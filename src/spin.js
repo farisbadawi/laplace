@@ -7,10 +7,10 @@
 // The result is read from the camera or typed in; either way the spin is scored and the
 // wheel profile learns from it. The engine never waits forever: every state has a way out.
 
-import { fitBall, fitRotor, ballAt } from './physics.js';
+import { fitBall, fitRotor, ballAt, toCritical } from './physics.js';
 import { fitCircle } from './geometry.js';
 import { predict } from './predictor.js';
-import { BallTracker } from './balltrack.js';
+import { BallTracker, launchLike } from './balltrack.js';
 import { lapSample, spinCurve, packCurve, predictFromCurve } from './curve.js';
 import { TAU, wrapPi } from './wheel.js';
 
@@ -116,7 +116,7 @@ export class SpinEngine {
     const cands = ball && ball.cands ? ball.cands : [];
     const bt = this.bt.update(t, cands, this.rotorFit ? this.rotorFit.w : 0);
     if (this.state === 'idle') {
-      if (bt) this.startSpin(bt, events);
+      if (bt && launchLike(bt, t)) this.startSpin(bt, events);
       else if (pocket && this.last) this.lateRead(t, pocket, events);
     }
     else if (this.state === 'tracking') this.trackStep(t, bt, pocket, events);
@@ -186,20 +186,25 @@ export class SpinEngine {
     };
     this.spin = s;
     this.state = 'tracking';
-    for (const p of bt.pts) this.append(s, p, false);
+    const pts = coherentTail(bt);
+    s.tStart = pts[0].t;
+    for (const p of pts) this.append(s, p, false);
     events.push({ type: 'spin-start', t: s.tStart, dir });
   }
 
   // add one sighting. gap = true when it comes after a stretch out of sight: then the lap
   // count comes from the prediction (nearest lap), not from the previous sighting.
-  append(s, p, gap) {
+  // wAfter: the ball's speed as measured after the gap, when known. Early in a spin the
+  // physics fit is not there yet; then the turn made across the gap is best judged from the
+  // speed on both sides of it (their mean), not from the speed before it alone.
+  append(s, p, gap, wAfter = 0) {
     const n = s.t.length;
     if (n && p.t <= s.t[n - 1]) return false;
     const { a, rho } = this.polar(p.x, p.y);
     let u;
     if (!n) { s.thetaRef = a; u = 0; }
     else if (gap) {
-      const uP = this.predictU(p.t);
+      const uP = wAfter > 0 && !this.fitOk(p.t) ? s.u[n - 1] + 0.5 * (s.wEst + wAfter) * (p.t - s.t[n - 1]) : this.predictU(p.t);
       u = uP + s.dir * wrapPi(a - (s.thetaRef + s.dir * uP));
       if (u < s.u[n - 1]) u = s.u[n - 1] + Math.abs(wrapPi(a - s.th[n - 1])); // never backwards
     } else u = s.u[n - 1] + s.dir * wrapPi(a - s.th[n - 1]);
@@ -286,12 +291,22 @@ export class SpinEngine {
       if (bt.id === s.trackId) {
         for (const p of bt.pts) this.append(s, p, false);
         seen = s.t.length > n0;
-      } else if (Math.sign(bt.w) === s.dir) {
+      } else {
         // a ball-like track after a stretch out of sight: the same ball if its speed fits
         const ratio = Math.abs(bt.w) / wNow;
-        if (ratio > 0.35 && ratio < 2.5) {
+        const fits = Math.sign(bt.w) === s.dir && ratio > 0.35 && ratio < 2.5;
+        // Until a spin is confirmed, what is being followed may not be the ball at all (a
+        // hand reaching in). A track that plainly is a ball on the rim, and is not simply
+        // the same thing picked up again, takes over at once: the real ball never waits.
+        if (!s.confirmed && launchLike(bt, t) && !(fits && ratio > 0.5 && ratio < 2)) {
+          events.push({ type: 'spin-abort' });
+          this.spin = null; this.state = 'idle';
+          this.startSpin(bt, events);
+          return;
+        }
+        if (fits) {
           let first = true;
-          for (const p of bt.pts) { if (this.append(s, p, first)) first = false; }
+          for (const p of coherentTail(bt)) { if (this.append(s, p, first, first ? Math.abs(bt.w) : 0)) first = false; }
           if (s.t.length > n0) { s.trackId = bt.id; seen = true; }
         }
       }
@@ -336,6 +351,10 @@ export class SpinEngine {
       events.push({ type: 'spin-confirmed' });
     }
 
+    // Solid: it has held the rim for a third of a lap. Not yet proof of a spin (nothing is
+    // locked or scored on it), but enough to start showing a live call.
+    if (!s.solid && s.t.length >= 10 && tracked >= 0.4 && s.u[s.u.length - 1] - s.u[0] >= 0.33 * TAU) s.solid = true;
+
     // Caught only the end of a spin (under a lap seen)? Still a ball on the rim if it moved
     // steadily for a while: its landing is read, but it is never scored as a call.
     const plausible = s.confirmed || (s.t.length >= 12 && tracked >= 0.6 && s.u[s.u.length - 1] - s.u[0] >= 0.22 * TAU);
@@ -367,7 +386,12 @@ export class SpinEngine {
     // without overwhelming evidence.
     const farOff = s.pred && s.pred.curve && s.pred.tDrop.p50 - t > 2.5;
     if (farOff) { inward = s.lowRho >= 12; away = lostFor > Math.min(3.5, 1.4 * lap + 0.5); }
-    const gone = s.confirmed ? (inward || away) : ((plausible && inward) || lostFor > Math.min(3.5, 1.4 * lap + 0.5));
+    // A handful of sightings and then nothing: not worth waiting a whole lap for. If it was
+    // the ball after all, it is picked up again the moment it shows.
+    // (Anything doing a full turn a second with a steady radius is a ball: that one is
+    // given the usual lap to show itself again.)
+    const fizzled = !plausible && lostFor > 1.0 && s.wEst < TAU;
+    const gone = s.confirmed ? (inward || away) : ((plausible && inward) || fizzled || lostFor > Math.min(3.5, Math.max(1.5, 1.4 * lap + 0.5)));
     if (gone && !s.pending) {
       if (!plausible) {
         // false start (a hand, a flicker): forget it
@@ -465,6 +489,10 @@ export class SpinEngine {
     if (fit && Number.isFinite(fit.w0) && fit.w0 > 0) {
       const w = ballAt(fit, tl).w;
       ok = w > 0.6 * s.wEst && w < 1.6 * s.wEst;
+      // A fit that has the ball circling for most of a minute more has run away (too few
+      // sightings to pin the slow-down): no roulette ball stays up that long.
+      const wc = Math.exp(pr.lwc.mu);
+      if (ok && w > wc && !(toCritical(w, fit.alpha, fit.beta, wc).tau < 45)) ok = false;
     }
     if (ok) { s.fit = fit; return; }
     const la = pr.la.mu, lb = pr.lb.mu;
@@ -531,32 +559,34 @@ export class SpinEngine {
     if (!s.tDropped || !s.confirmed || s.resultSource === 'manual') return;
     if (!this.pocketVote(s, t, pocket)) return;
     if (s.result === undefined) this.setResult(this.wheel.numberAt(s.voteK), t, events, 'auto');
-    else if (s.voteK !== s.resultIdx && t - s.tDropped < 20) this.setResult(this.wheel.numberAt(s.voteK), t, events, 'auto');
+    // (a correction has to come soon after the first reading: later than that it is the
+    // dealer's hand lifting the ball out, not the ball still rolling)
+    else if (s.voteK !== s.resultIdx && t - s.tDropped < 20 && t - s.tResult < 5) this.setResult(this.wheel.numberAt(s.voteK), t, events, 'auto');
   }
 
   droppedStep(t, bt, pocket, events) {
     const s = this.spin;
-    // A fragment (never confirmed as a spin) must not stand in the way of a real one: if a
-    // ball is now plainly circling the rim, in either direction, start afresh with it.
-    if (!s.confirmed && bt && bt.fresh) {
+    // A ball plainly circling the rim is never ignored. Either the drop was a false alarm
+    // (same direction, a speed that fits: carry on with this spin), or this is the next
+    // spin (anything else: the old spin is over, start afresh with the new ball).
+    let rimBall = false, same = false;
+    if (bt && bt.fresh) {
       const lp = bt.pts[bt.pts.length - 1], q = this.polar(lp.x, lp.y);
       const onRim = this.track ? q.rho > 0.9 : q.rho > 0.85 * (s.rhoTyp || 1.3);
-      s.newHits = onRim && Math.abs(bt.w) > 0.5 ? (s.newHits || 0) + 1 : Math.max(0, (s.newHits || 0) - 2);
-      if (s.newHits >= 5) {
-        events.push({ type: 'spin-abort' });
-        this.spin = null; this.state = 'idle';
-        this.startSpin(bt, events);
-        return;
-      }
-    }
-    // Safety net: if the ball is plainly still circling the rim, the drop was a false alarm.
-    // Go back to tracking instead of reading a result that is not there yet.
-    if (s.confirmed && bt && bt.fresh && Math.sign(bt.w) === s.dir && t - s.tDropped < 8) {
       const ratio = Math.abs(bt.w) / Math.max(0.3, s.wEst);
-      const lp = bt.pts[bt.pts.length - 1];
-      const q = this.polar(lp.x, lp.y);
-      const onRim = this.track ? q.rho > 0.9 : q.rho > 0.85 * (s.rhoTyp || 1.3);
-      s.resumeHits = ratio > 0.35 && ratio < 2 && onRim ? s.resumeHits + 1 : Math.max(0, s.resumeHits - 2);
+      rimBall = onRim && launchLike(bt, t);
+      same = s.confirmed && Math.sign(bt.w) === s.dir && t - s.tDropped < 8 && ratio > 0.35 && ratio < 2 && onRim;
+    }
+    s.newHits = rimBall && !same ? (s.newHits || 0) + 1 : Math.max(0, (s.newHits || 0) - 2);
+    if (s.newHits >= 5) {
+      if (s.confirmed) { events.push({ type: 'need-result' }); this.last = s; }
+      else events.push({ type: 'spin-abort' });
+      this.spin = null; this.state = 'idle';
+      this.startSpin(bt, events);
+      return;
+    }
+    {
+      s.resumeHits = same ? s.resumeHits + 1 : Math.max(0, s.resumeHits - 2);
       if (s.resumeHits >= 5) {
         this.state = 'tracking';
         s.tDrop = undefined; s.votes = []; s.pending = null; s.lowRho = 0; s.unseenAngle = 0; s.unseenTime = 0;
@@ -648,6 +678,27 @@ export class SpinEngine {
     this.spin = null;
     this.state = 'idle';
   }
+}
+
+// The part of a track's history that is one steady run round the rim, counted back from the
+// newest sighting. A track can begin on something else (a glint, a hand) before it finds the
+// ball; that earlier stretch must not be counted as laps of this spin.
+function coherentTail(bt) {
+  const p = bt.pts, n = p.length, w = bt.w;
+  let k = n - 1;
+  for (; k > 0; k--) {
+    const dt = p[k].t - p[k - 1].t;
+    if (dt <= 0 || dt > 0.5) break;
+    const step = wrapPi(Math.atan2(p[k].y, p[k].x) - Math.atan2(p[k - 1].y, p[k - 1].x)) / dt;
+    if (Math.sign(step) !== Math.sign(w) || Math.abs(step) < 0.3 * Math.abs(w) || Math.abs(step) > 3 * Math.abs(w)) {
+      // one jittery step is forgiven if the run carries on steadily before it
+      if (k < 2) break;
+      const dt2 = p[k].t - p[k - 2].t;
+      const step2 = wrapPi(Math.atan2(p[k].y, p[k].x) - Math.atan2(p[k - 2].y, p[k - 2].x)) / dt2;
+      if (dt2 > 0.5 || Math.sign(step2) !== Math.sign(w) || Math.abs(step2) < 0.4 * Math.abs(w) || Math.abs(step2) > 2.5 * Math.abs(w)) break;
+    }
+  }
+  return p.slice(Math.min(k, n - 2));
 }
 
 function median(arr) {

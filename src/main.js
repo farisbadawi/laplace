@@ -302,7 +302,13 @@ function processFrame(img, t, draw = true) {
     const sp = pipe.engine.spin;
     app.trail = [];
     if (sp && out.state === 'tracking') {
-      for (let i = sp.t.length - 1; i >= 0 && t - sp.t[i] < 0.45; i--) app.trail.unshift({ t: sp.t[i], x: sp.px[i], y: sp.py[i] });
+      for (let i = sp.t.length - 1; i >= 0 && t - sp.t[i] < 0.7; i--) app.trail.unshift({ t: sp.t[i], x: sp.px[i], y: sp.py[i] });
+    } else if (out.state === 'idle') {
+      // nothing decided yet, but if something is circling the rim, show that it is seen
+      let best = null;
+      for (const tr of pipe.engine.bt.moving(t)) if (!best || Math.abs(tr.ua) > Math.abs(best.ua)) best = tr;
+      if (best) for (let i = best.pts.length - 1; i >= 0 && t - best.pts[i].t < 0.7; i--) app.trail.unshift({ t: best.pts[i].t, x: best.pts[i].x, y: best.pts[i].y });
+      app.early = best ? Math.abs(best.w) : 0;
     }
   } else if (!pipe.locked) {
     app.lockedAtWall = 0;
@@ -386,22 +392,35 @@ function drawOverlays(g, s, out) {
     for (let i = 4; i >= 0; i--) pts.push(at(c - pw / 2 + (pw * i) / 4, G.rin));
     path(g, pts);
   };
-  const label = (idx, text, color, rho = 1.13) => {
+  // type sized to the wheel as it appears: about four tenths of a pocket's width
+  const pocketPx = (TAU * Math.max(G.E.a, G.E.b) * 1.13 * s) / G.N;
+  const fs = Math.min(17, 0.46 * pocketPx);
+  const label = (idx, text, color, rho = 1.13, size = fs) => {
     const p = at(phi + nd * idx * pw, rho);
-    g.font = `400 ${17 * lw}px 'Instrument Serif', Georgia, serif`;
+    g.font = `400 ${size * lw}px 'Instrument Serif', Georgia, serif`;
     g.textAlign = 'center'; g.textBaseline = 'middle';
     g.lineWidth = 3 * lw; g.strokeStyle = 'rgba(0,0,0,0.75)'; g.strokeText(text, p.x, p.y);
     g.fillStyle = color; g.fillText(text, p.x, p.y);
   };
+  // Every pocket, numbered where the app believes it is, riding round with the rotor. If
+  // the reading is right the numbers sit on their pockets; if it is not, that shows at once.
+  const readable = out.rotor.conf >= 0.4;
   if (fresh > 0) {
-    // confirmation: every pocket boundary and number, drawn where it thinks they are
     g.strokeStyle = `rgba(243,238,221,${0.8 * fresh})`; g.lineWidth = 1 * lw;
     for (let i = 0; i < G.N; i++) {
       const a = at(phi + nd * (i - 0.5) * pw, 1), b = at(phi + nd * (i - 0.5) * pw, G.rin);
       g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
     }
-    g.globalAlpha = fresh;
-    for (let i = 0; i < G.N; i += 1) label(i, String(wheel.numberAt(i)), i === 0 ? '#58D68D' : '#F3EEDD', 1.14);
+  }
+  if (readable && fs >= 7) {
+    // short ticks on the rim at each pocket boundary
+    g.strokeStyle = 'rgba(243,238,221,0.55)'; g.lineWidth = 1 * lw;
+    for (let i = 0; i < G.N; i++) {
+      const a = at(phi + nd * (i - 0.5) * pw, 1), b = at(phi + nd * (i - 0.5) * pw, 1.035);
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+    }
+    g.globalAlpha = 0.62 + 0.38 * fresh;
+    for (let i = 0; i < G.N; i++) label(i, String(wheel.numberAt(i)), wheel.numberAt(i) === 0 || wheel.numberAt(i) === '00' ? '#58D68D' : '#F3EEDD', 1.12);
     g.globalAlpha = 1;
   }
   const spin = e.spin || e.last;
@@ -427,29 +446,61 @@ function drawOverlays(g, s, out) {
   const topIdx = L ? L.topIdx : pred ? pred.top : null;
   if (topIdx !== null && topIdx !== undefined && e.state !== 'idle') {
     cellPath(topIdx); g.strokeStyle = '#D2A94E'; g.lineWidth = 2.6 * lw; g.stroke();
-    if (!fresh) label(topIdx, String(wheel.numberAt(topIdx)), '#D2A94E');
+    label(topIdx, String(wheel.numberAt(topIdx)), '#D2A94E', 1.12, Math.max(fs, 15));
   }
   if (spin && spin.resultIdx !== undefined && e.state !== 'tracking') {
     cellPath(spin.resultIdx); g.strokeStyle = '#ffffff'; g.lineWidth = 2.6 * lw; g.stroke();
   }
+  // The ball's path over the last moments: thin and faint at the tail, full at the ball.
+  // Drawn along the rim, not as straight lines between sightings: a fast ball covers a
+  // sixth of the wheel between two frames, and a chord across the bowl is not where it went.
   if (app.trail.length > 1) {
-    g.lineWidth = 2.2 * lw; g.lineCap = 'round';
-    for (let i = 1; i < app.trail.length; i++) {
-      const p = st(app.trail[i - 1].x, app.trail[i - 1].y), q = st(app.trail[i].x, app.trail[i].y);
-      g.strokeStyle = `rgba(255,255,255,${(0.7 * i) / app.trail.length})`;
-      g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke();
+    g.lineCap = 'round';
+    const n = app.trail.length;
+    const pol = (q) => ({ a: Math.atan2(q.y - tr.y, q.x - tr.x), r: Math.hypot(q.x - tr.x, q.y - tr.y) });
+    const sdir = e.spin ? e.spin.dir : 0;
+    for (let i = 1; i < n; i++) {
+      if (app.trail[i].t - app.trail[i - 1].t > 0.2) continue; // a stretch out of sight: no line across it
+      const A = pol(app.trail[i - 1]), B = pol(app.trail[i]);
+      let da = Math.atan2(Math.sin(B.a - A.a), Math.cos(B.a - A.a));
+      if (sdir && Math.sign(da) !== sdir && Math.abs(da) > 2.2) da += sdir * TAU; // nearly half a turn in one frame: go the way the ball goes
+      const steps = Math.max(1, Math.ceil(Math.abs(da) / 0.07));
+      const k = i / n;
+      g.lineWidth = (1 + 2.4 * k) * lw;
+      g.strokeStyle = `rgba(255,255,255,${0.08 + 0.8 * k * k})`;
+      g.beginPath();
+      for (let j = 0; j <= steps; j++) {
+        const f = j / steps, a = A.a + da * f, r = A.r + (B.r - A.r) * f;
+        const q = st(tr.x + r * Math.cos(a), tr.y + r * Math.sin(a));
+        if (j) g.lineTo(q.x, q.y); else g.moveTo(q.x, q.y);
+      }
+      g.stroke();
     }
     g.lineCap = 'butt';
   }
+  const tag = (p, text) => {
+    g.font = `500 ${11 * lw}px 'Barlow Condensed', 'Barlow', sans-serif`;
+    g.textAlign = 'left'; g.textBaseline = 'middle';
+    g.lineWidth = 3 * lw; g.strokeStyle = 'rgba(0,0,0,0.7)'; g.strokeText(text, p.x + 13 * lw, p.y - 11 * lw);
+    g.fillStyle = '#ffffff'; g.fillText(text, p.x + 13 * lw, p.y - 11 * lw);
+  };
+  const lastSeen = app.trail.length ? app.trail[app.trail.length - 1] : null;
   if (e.state === 'tracking' && out.hint) {
     // The ball: a solid ring where it is seen. When it is out of sight (off the edge of the
     // picture, behind the rim) a dashed ring keeps going where physics says it is.
-    const seen = app.trail.length && out.t - app.trail[app.trail.length - 1].t < 0.08;
-    const p = seen ? st(app.trail[app.trail.length - 1].x, app.trail[app.trail.length - 1].y) : st(out.hint.x, out.hint.y);
+    const seen = lastSeen && out.t - lastSeen.t < 0.08;
+    const p = seen ? st(lastSeen.x, lastSeen.y) : st(out.hint.x, out.hint.y);
     g.strokeStyle = '#ffffff'; g.lineWidth = 1.8 * lw;
     if (!seen) g.setLineDash([4 * lw, 4 * lw]);
     g.beginPath(); g.arc(p.x, p.y, 8 * lw, 0, TAU); g.stroke();
     g.setLineDash([]);
+    tag(p, `${(e.currentW(out.t) / TAU).toFixed(2)} rev/s`);
+  } else if (e.state === 'idle' && lastSeen && out.t - lastSeen.t < 0.08) {
+    // seen, not yet called a spin: a lighter ring, so it is plain the ball was picked up
+    const p = st(lastSeen.x, lastSeen.y);
+    g.strokeStyle = 'rgba(255,255,255,0.8)'; g.lineWidth = 1.4 * lw;
+    g.beginPath(); g.arc(p.x, p.y, 8 * lw, 0, TAU); g.stroke();
+    if (app.early) tag(p, `${(app.early / TAU).toFixed(2)} rev/s`);
   }
 }
 
@@ -594,7 +645,7 @@ function updateCall(tNow) {
   const callText = (i) => `${nm(i)} ${colorOf(nm(i))}`;
   // a ball that has only just been spotted may be the dealer's hand: until it has gone
   // round once, keep showing the last spin's outcome
-  const fresh = e.spin && (e.spin.confirmed || !e.last);
+  const fresh = e.spin && (e.spin.confirmed || e.spin.solid || !e.last);
   const sp = fresh ? e.spin : e.last || e.spin;
   if (!sp) { setCall({ mode: 'idle', state: 'Ready', num: null, main: 'Spin the wheel', sub: learnedLine }); return; }
   const L = sp.locked, pred = sp.pred;
@@ -607,13 +658,14 @@ function updateCall(tNow) {
     return;
   }
   if (e.state === 'tracking' && sp === e.spin) {
-    if (!sp.confirmed) { setCall({ mode: 'live', state: 'Ball spotted', num: null, main: 'Tracking', sub: 'Following it for a lap to be sure it is a spin' }); return; }
+    if (!sp.confirmed && !sp.solid) { setCall({ mode: 'live', state: 'Ball spotted', num: null, main: 'Tracking', sub: 'Making sure it is a spin' }); return; }
     if (!pred || e.rotorStale(tNow)) { setCall({ mode: 'live', state: 'Measuring the ball and the rotor', num: null, main: 'Tracking', sub: e.rotorStale(tNow) ? 'Waiting until the rotor can be read' : learnedLine }); return; }
     const src = L || pred, topIdx = L ? L.topIdx : pred.top;
     const toDrop = Math.max(0, pred.tDrop.p50 - tNow);
+    const soon = pred.overdue || toDrop < 0.25;
     setCall({
       mode: L ? 'locked' : 'live',
-      state: L ? `Locked. Drop in about ${toDrop.toFixed(1)} s` : `Live. ${lockNote(toDrop)}`,
+      state: L ? (soon ? 'Locked. Drop any moment' : `Locked. Drop in about ${toDrop.toFixed(1)} s`) : `Live. ${soon ? 'Drop any moment' : lockNote(toDrop)}`,
       num: nm(topIdx), main: callText(topIdx),
       sub: `${pct(src.topP)} on this pocket, ${pct(src.windowP)} on this section`,
       chips: L ? L.windowIdx : pred.window, centre: topIdx,
@@ -688,7 +740,7 @@ function updateAll() {
   $('mBall').textContent = Number.isFinite(ballW) ? `${fmt(ballW / TAU)} rev/s` : '-';
   $('mRotor').textContent = e && pipe.locked ? `${fmt(Math.abs(e.rotorSpeed()) / TAU)} rev/s` : '-';
   const sp = e && (e.spin || e.last);
-  $('mDrop').textContent = e && e.state === 'tracking' && e.spin.pred ? `${fmt(Math.max(0, e.spin.pred.tDrop.p50 - tNow), 1)} s` : e && e.state === 'dropped' ? 'dropped' : '-';
+  $('mDrop').textContent = e && e.state === 'tracking' && e.spin.pred ? (e.spin.pred.overdue || e.spin.pred.tDrop.p50 - tNow < 0.25 ? 'any moment' : `${fmt(e.spin.pred.tDrop.p50 - tNow, 1)} s`) : e && e.state === 'dropped' ? 'dropped' : '-';
   $('mWheel').textContent = e ? `${typeName(pipe.wheel)} ${pipe.wheel.N}` : '-';
 
   drawConfidence($('confChart'), {

@@ -48,6 +48,8 @@ function greenSmear(col, N, near, twoZeros) {
 }
 import { TAU, wrapPi } from './wheel.js';
 
+const STREAK_HALF = [2, 5, 10];
+const HOT_MAX = 8; // a ball at 3 turns a second, two frames a pass, reaches about 6.7
 const NA_R = 512;
 const NA_S = 360, NR_S = 24, S_R0 = 1.05, S_R1 = 2.1;
 
@@ -66,7 +68,7 @@ export class Analyzer {
   // forget references (new wheel lock)
   reset() {
     this.lastPhi = null; this.lastT = null; this.rotorRate = 0; this.steady = 0; this.phiImg = 0;
-    this.bg = null; this.noise = new Float32Array(NA_S * NR_S).fill(4);
+    this.bgRot = null; this.mu = null;
     this.statRef = null; this.alphaBins = 0; this.alphaConf = 0;
     this.lastBallBin = -1; this.pkRef = null; this.candHist = [];
     // rotor extent: until tested, assume the rotor may reach 1.2 lock radii
@@ -349,95 +351,176 @@ export class Analyzer {
     }
   }
 
-  measureBall(hint) {
+  // What stands out in the ball strip this frame, in units of the noise.
+  //
+  // The strip is compared with itself over time. Every bin keeps a running picture of what
+  // is normally there and how much it normally flickers; what counts is light that is new,
+  // well beyond that flicker, and thin across the track. That is exactly what a ball is,
+  // at any speed: a slow ball is a dot, a fast one a long faint streak, and in both cases
+  // the bowl behind it was there a moment ago and cancels out. A reaching hand is new too,
+  // but it is wide across the track, so it cancels against itself.
+  signalTemporal(rotorBin) {
     const n = NA_S * NR_S, L = this.aligned;
-    const sh = this.alignShift;
+    if (!this.mu) {
+      this.mu = Float32Array.from(L);
+      this.dev = new Float32Array(n).fill(2);
+      this.muStill = new Uint8Array(n);
+      this.hot = new Float32Array(n);
+      this.bgRot = new Float32Array(n);
+      this.stillRot = new Uint8Array(n);
+      this.sigma = 4;
+      return false;
+    }
+    const mu = this.mu, dev = this.dev, st = this.muStill, hot = this.hot;
+    const D = this.dif || (this.dif = new Float32Array(n));
+    const busy = this.busy || (this.busy = new Uint8Array(n)); // bins that changed a lot this frame
+    const lim = 3 * this.sigma;
+    const res = [];
+    for (let b = 0; b < n; b++) {
+      const v = L[b];
+      if (v < 0) { D[b] = NaN; mu[b] = -1; busy[b] = 0; continue; } // off the picture
+      if (mu[b] < 0) { mu[b] = v; D[b] = 0; busy[b] = 0; continue; } // just came into the picture
+      const d = v - mu[b], ad = d < 0 ? -d : d;
+      D[b] = d;
+      busy[b] = ad > 3 * (this.sigma + dev[b]) ? 1 : 0;
+      // The background follows slow change freely, but something that suddenly differs a lot
+      // (the ball going past) barely moves it, unless it stays: then it is the new background.
+      // A bin that keeps flaring up is a flickering reflection or a screen graphic, not the
+      // ball: the ball crosses any one spot once a lap. (Leaky count of recent flare-ups.)
+      hot[b] *= 0.97;
+      if (ad > lim + 2 * dev[b]) {
+        hot[b] += 1;
+        if (st[b] < 255) st[b]++;
+        if (st[b] >= 10) { mu[b] += 0.3 * d; dev[b] += 0.1 * (ad - dev[b]); }
+        else mu[b] += 0.05 * (d > 0 ? lim : -lim);
+      } else {
+        st[b] = 0;
+        mu[b] += 0.15 * d;
+        dev[b] += 0.05 * (ad - dev[b]);
+      }
+      if (b % 7 === 0) res.push(ad);
+    }
+    res.sort((x, y) => x - y);
+    const sigma = (res.length ? res[res.length >> 1] * 1.48 : 0) + 2.5;
+    this.sigma = sigma;
+    // thin across the track: brighter than the bowl two bins in and two bins out
     const T = this.blob || (this.blob = new Float32Array(n));
     const KR = 2;
     for (let a = 0; a < NA_S; a++) {
       const a0 = a * NR_S;
       for (let r = 0; r < NR_S; r++) {
-        if (r < this.ballR0) { T[a0 + r] = 0; continue; } // still rotor here
-        const v = L[a0 + r];
-        const lc = L[a0 + Math.max(0, r - KR)], ld = L[a0 + Math.min(NR_S - 1, r + KR)];
-        if (v < 0 || lc < 0 || ld < 0) { T[a0 + r] = -1; continue; }
-        const t = v - Math.max(lc, ld);
-        T[a0 + r] = t > 0 ? t : 0;
+        const b = a0 + r;
+        if (r < this.ballR0) { T[b] = 0; continue; } // still rotor here
+        const v = D[b], lc = D[a0 + Math.max(0, r - KR)], ld = D[a0 + Math.min(NR_S - 1, r + KR)];
+        if (v !== v || lc !== lc || ld !== ld) { T[b] = 0; continue; }
+        if (hot[b] > HOT_MAX) { T[b] = 0; continue; }
+        const side = lc > ld ? lc : ld;
+        T[b] = (v - (side > 0 ? side : 0)) / (sigma + 1.5 * dev[b]);
       }
     }
-    // Neighbourhood maximum of the blob response (slack for a jittery lock)
-    const M = this.blobMax0 || (this.blobMax0 = new Float32Array(n));
+    // Second background, riding on the rotor: bright marks that turn with the rotor (the
+    // edge of the number ring, chrome, the rotor mirrored in a polished bowl) are new in
+    // every frame as far as the picture goes. Looked at from the rotor they do not move at
+    // all, while a ball on the rim always moves against the rotor.
+    const X = this.excess || (this.excess = new Float32Array(n));
+    const rot = rotorBin === null ? null : ((Math.round(rotorBin) % NA_S) + NA_S) % NA_S;
+    if (rot === null) { X.set(T); this.ringVeto(X); return true; }
+    const bgR = this.bgRot, stillR = this.stillRot;
     for (let a = 0; a < NA_S; a++) {
-      for (let r = 0; r < NR_S; r++) {
-        let top = 0;
+      const src = a * NR_S, dst = ((a - rot + NA_S) % NA_S) * NR_S;
+      for (let r = this.ballR0; r < NR_S; r++) {
+        // strongest response here or right next door (slack for a jittery lock)
+        let e = 0;
         for (let da = -2; da <= 2; da++) {
-          const aa = (((a + da) % NA_S) + NA_S) % NA_S;
-          for (let rr = Math.max(0, r - 1); rr <= Math.min(NR_S - 1, r + 1); rr++) {
-            const q = T[aa * NR_S + rr];
-            if (q > top) top = q;
-          }
+          const aa = ((a + da + NA_S) % NA_S) * NR_S;
+          for (let rr = r > 0 ? r - 1 : r; rr <= r + 1 && rr < NR_S; rr++) { const q = T[aa + rr]; if (q > e) e = q; }
         }
-        M[a * NR_S + r] = top;
+        const q = dst + r;
+        if (e > bgR[q] + 2) {
+          if (stillR[q] < 255) stillR[q]++;
+          if (stillR[q] >= 6) bgR[q] += 0.3 * (e - bgR[q]);
+        } else {
+          stillR[q] = 0;
+          bgR[q] += 0.03 * (e - bgR[q]);
+        }
+        X[src + r] = T[src + r] - bgR[q];
       }
+      for (let r = 0; r < this.ballR0; r++) X[src + r] = 0;
     }
-    if (!this.bg) {
-      this.bg = Float32Array.from(M);
-      this.still = new Uint8Array(n);
-      this.sigma = 6;
-      this.lastBallBin = -1;
-      return { found: false };
-    }
-    // Background = bright spots that stay put. A spot is only accepted as fixed after it has
-    // sat in the same place for 12 frames running (0.4 s). A rolling ball never does, however
-    // slowly it rolls, so it can never fade itself out; a glint or deflector always does.
-    const bg = this.bg, still = this.still, margin = 2 * this.sigma;
-    const res = [];
-    for (let b = 0; b < n; b++) {
-      const m = M[b];
-      if (m > bg[b] + margin) {
-        if (still[b] < 255) still[b]++;
-        if (still[b] >= 12) bg[b] += 0.3 * (m - bg[b]);
-      } else {
-        still[b] = 0;
-        bg[b] += (m > bg[b] ? 0.3 : 0.03) * (m - bg[b]);
-      }
-      if (b % 7 === 0 && T[b] >= 0) res.push(Math.abs(T[b] - bg[b]));
-    }
-    res.sort((x, y) => x - y);
-    const sigma = (res.length ? res[res.length >> 1] * 1.48 : 0) + 2.5;
-    this.sigma = sigma;
-    // A fast ball is a faint streak: its light is spread along the track. Adding up five
-    // neighbouring bins along the track gathers that light back (noise grows only as the
-    // square root), so faint streaks stand out as clearly as slow bright dots.
-    const P = new Float32Array(NA_S), Rb = new Int8Array(NA_S);
-    const norm = sigma * Math.sqrt(5);
+    this.ringVeto(X);
+    return true;
+  }
+
+  // A ball is in one place. Something that lights up a whole ring of the strip at once (the
+  // rotor's edge while it is being spun up too fast to read, a camera knock) is not a ball:
+  // that radius is ignored for this frame.
+  ringVeto(X) {
     for (let r = this.ballR0; r < NR_S; r++) {
-      let acc = 0;
-      const at = (a) => { const b = (((a % NA_S) + NA_S) % NA_S) * NR_S + r; return T[b] < 0 ? 0 : T[b] - bg[b]; };
-      for (let d = -2; d <= 2; d++) acc += at(d);
-      for (let a = 0; a < NA_S; a++) {
-        const sc = acc / norm;
-        if (sc > P[a]) { P[a] = sc; Rb[a] = r; }
-        acc += at(a + 3) - at(a - 2);
+      let c = 0;
+      for (let a = 0; a < NA_S; a++) if (X[a * NR_S + r] > 2.5) c++;
+      if (c > 0.16 * NA_S) for (let a = 0; a < NA_S; a++) X[a * NR_S + r] = 0;
+    }
+  }
+
+  // How much else is changing round a candidate, apart from the candidate itself? A ball on
+  // the rim is alone: the bowl around it is still. A hand reaching in changes everything
+  // around its fingertips. Returns the share of nearby bins (other radii) that changed.
+  commotion(aBin, rBin) {
+    const busy = this.busy;
+    if (!busy) return 0;
+    let c = 0, tot = 0;
+    for (let da = -12; da <= 12; da++) {
+      const a0 = ((aBin + da + NA_S) % NA_S) * NR_S;
+      for (let r = this.ballR0; r < NR_S; r++) {
+        if (r >= rBin - 2 && r <= rBin + 2) continue;
+        tot++; c += busy[a0 + r];
+      }
+    }
+    return tot ? c / tot : 0;
+  }
+
+  // rotorBin: how far the rotor has turned, in strip bins (null when it cannot be read)
+  measureBall(hint, rotorBin = null) {
+    const sh = this.alignShift;
+    const ready = this.signalTemporal(rotorBin);
+    if (!ready) { this.lastBallBin = -1; return { found: false, cands: [] }; }
+    const X = this.excess;
+    // The faster the ball, the longer and fainter the streak, so the light is gathered over
+    // three lengths (5, 11 and 21 degrees of track) and the best one counts.
+    const P = new Float32Array(NA_S), Rb = new Int8Array(NA_S);
+    const P5 = new Float32Array(NA_S); // the shortest length alone: sharpest for placing a dot
+    const cum = this.cum || (this.cum = new Float64Array(3 * NA_S + 1));
+    for (let r = this.ballR0; r < NR_S; r++) {
+      for (let a = 0; a < 3 * NA_S; a++) cum[a + 1] = cum[a] + X[(a % NA_S) * NR_S + r];
+      for (let k = 0; k < STREAK_HALF.length; k++) {
+        const h = STREAK_HALF[k], norm = Math.sqrt(2 * h + 1);
+        for (let a = 0; a < NA_S; a++) {
+          const c = a + NA_S; // middle copy: windows wrap round cleanly
+          const sc = (cum[c + h + 1] - cum[c - h]) / norm;
+          if (sc > P[a]) { P[a] = sc; Rb[a] = r; }
+          if (k === 0 && sc > P5[a]) P5[a] = sc;
+        }
       }
     }
     const TH = 4.0;
     // centroid of the run of bright bins around a peak: the middle of a streak is where the
     // ball was at the middle of the exposure
     const describe = (pa) => {
+      // a dot is placed by the short length (sharper); a faint streak only shows in the long ones
+      const Q = P5[pa] >= TH ? P5 : P;
       let lo = 0, hi = 0;
-      while (lo > -30 && P[(pa + lo - 1 + NA_S) % NA_S] >= TH * 0.5) lo--;
-      while (hi < 30 && P[(pa + hi + 1) % NA_S] >= TH * 0.5) hi++;
+      while (lo > -30 && Q[(pa + lo - 1 + NA_S) % NA_S] >= TH * 0.5) lo--;
+      while (hi < 30 && Q[(pa + hi + 1) % NA_S] >= TH * 0.5) hi++;
       let sw = 0, sa = 0, sr = 0;
       for (let d = lo; d <= hi; d++) {
-        const a = (pa + d + NA_S) % NA_S, w = P[a];
+        const a = (pa + d + NA_S) % NA_S, w = Q[a];
         sw += w; sa += w * d; sr += w * Rb[a];
       }
       const aC = pa + sa / sw + 0.5, rC = sr / sw + 0.5;
       // the strip was shifted by a whole number of bins; put back the fraction
       const angle = (((((aC + sh - this.alphaBins) / NA_S) * TAU) % TAU) + TAU) % TAU;
       const rho = S_R0 + (rC / NR_S) * (S_R1 - S_R0);
-      return { found: true, angle, rho, x: rho * Math.cos(angle), y: rho * Math.sin(angle), strength: P[pa], bin: Math.round(aC + sh) };
+      return { found: true, angle, rho, x: rho * Math.cos(angle), y: rho * Math.sin(angle), strength: P[pa], bin: Math.round(aC + sh), aBin: pa, rBin: Rb[pa] };
     };
     // every local peak is a candidate. A shiny wheel throws brief reflections that can
     // outshine the ball, so the caller gets several and decides by how they move.
@@ -459,6 +542,7 @@ export class Analyzer {
     const all = chosen.map(describe);
     const hist = this.candHist || (this.candHist = []);
     const cands = all.filter((c) => {
+      if (this.commotion(c.aBin, c.rBin) > 0.1) return false;
       let same = 0;
       for (const fr of hist) {
         if (fr.some((q) => Math.abs(wrapPi(q.angle - c.angle)) < (2 * TAU) / NA_S && Math.abs(q.rho - c.rho) < 0.06)) same++;
@@ -493,7 +577,7 @@ export class Analyzer {
     const rotor = this.measureRotor(G, rgba, W, H, t);
     this.alignStator();
     if (rotor.conf > 0.5) this.scanExtent(t, rotor.phi);
-    const ball = this.measureBall(hint);
+    const ball = this.measureBall(hint, rotor.conf > 0.5 ? (rotor.phi / TAU) * NA_S : null);
     return { rotor, ball, alpha: this.alpha };
   }
 }

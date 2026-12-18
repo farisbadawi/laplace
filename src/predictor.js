@@ -34,6 +34,7 @@ export function predict(ctx) {
   const dropZone = new Float64Array(DZ);
   const tDrops = [];
   const ghosts = [];
+  let over = 0; // futures in which the ball should already have dropped
 
   // ball parameter block [u0, w0, la, lb] and its covariance
   const C4 = [0, 1, 2, 3].map((i) => [0, 1, 2, 3].map((j) => fit.cov[i][j]));
@@ -52,8 +53,17 @@ export function predict(ctx) {
     // drop speed for this wheel (plus tilt, if learned). Once offsets have been learned
     // they were computed with this exact drop speed, so its spin-to-spin scatter (and any
     // error in its average) is already inside the offsets' spread: do not count it twice.
-    const eps = fwd.n >= 2 ? 0 : gauss(rng) * lwc.sd;
+    let eps = fwd.n >= 2 ? 0 : gauss(rng) * lwc.sd;
     let wc = Math.exp(lwc.mu + eps);
+    // The ball is still up on the rim at the speed it has now. So whatever speed this wheel
+    // lets go at, it is lower than that: futures that say otherwise are ruled out by what
+    // the camera can see, and are redrawn from the part of the guess that is still possible.
+    if (wc > 0.97 * now.w) {
+      over++;
+      for (let k = 0; k < 6 && wc > 0.97 * now.w; k++) { eps = gauss(rng) * Math.max(lwc.sd, 0.06); wc = Math.exp(lwc.mu + eps); }
+      if (wc > 0.97 * now.w) wc = now.w * (0.85 + 0.12 * rng());
+      eps = Math.log(wc) - lwc.mu;
+    }
     let tD, uD;
     for (let it = 0; it < 3; it++) {
       if (now.w <= wc) { tD = tNow; uD = now.u; break; }
@@ -108,6 +118,9 @@ export function predict(ctx) {
     dropZone: Array.from(dropZone),
     ghosts,
     tNow,
+    // most futures had the ball down already: this wheel lets go later than assumed, and
+    // the drop is now a matter of moments, not a number
+    overdue: over / M > 0.5,
   };
 }
 
