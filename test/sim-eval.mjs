@@ -1,22 +1,20 @@
-// End-to-end evaluation on the simulated wheel: render frames, run the real pipeline,
-// compare with the known truth. Usage:
-//   node test/sim-eval.mjs [--spins 12] [--seed 1] [--fps 30] [--cam high|low|side|all] [--lock auto|early]
+// End-to-end evaluation on the simulated wheel: render frames, run the real pipeline (no
+// calibration, the wheel is found automatically), compare with the known truth.
+//   node test/sim-eval.mjs [--spins 12] [--cam high|mid|low|all] [--truth ideal] [--shake 0|1|2] [--type american]
 
 import { WheelSim, GEOM, TRUE_WHEEL } from '../src/synth/sim.js';
 import { WheelRenderer } from '../src/synth/render.js';
+import { HandShake } from '../src/synth/shake.js';
 import { Wheel, TAU, wrapPi } from '../src/wheel.js';
 import { WheelProfile } from '../src/learning.js';
 import { Pipeline } from '../src/pipeline.js';
-
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, v, i, arr) => {
   if (v.startsWith('--')) acc.push([v.slice(2), arr[i + 1]]);
   return acc;
 }, []));
-const SPINS = +(args.spins || 12);
-const SEED = +(args.seed || 1);
-const FPS = +(args.fps || 30);
-const LOCK = args.lock || 'auto';
+const SPINS = +(args.spins || 12), SEED = +(args.seed || 1), FPS = +(args.fps || 30), SHAKE = +(args.shake || 0);
+const TYPE = args.type || 'european';
 // --truth ideal: almost no randomness after the drop, to check the prediction chain itself
 const TRUTH = args.truth === 'ideal'
   ? { ...TRUE_WHEEL, wcSd: 0.002, paramSd: 0.01, tauFsd: 0.02, kickSd: 0.02, bounceSd: 0.4, tiltAmp: 0 }
@@ -31,75 +29,52 @@ const camList = args.cam === 'all' || !args.cam ? Object.keys(CAMS) : [args.cam]
 class MemStore { constructor() { this.m = {}; } getItem(k) { return this.m[k] ?? null; } setItem(k, v) { this.m[k] = v; } }
 
 function runCamera(camName) {
-  const wheel = new Wheel('european');
-  const sim = new WheelSim({ seed: SEED * 101 + camName.length, truth: TRUTH });
+  const wheel = new Wheel(TYPE);
+  const sim = new WheelSim({ seed: SEED * 101 + camName.length, wheelN: wheel.N, truth: TRUTH });
   const R = new WheelRenderer({ W: 640, H: 360, order: wheel.order, cam: CAMS[camName], seed: SEED });
+  const shake = SHAKE ? new HandShake({ W: R.W, H: R.H, amount: SHAKE, seed: SEED + 5 }) : null;
   const profile = new WheelProfile(new MemStore());
   profile.setPreset('casino');
-  const pipe = new Pipeline({ wheel, profile, opts: { lockMode: LOCK } });
-  let rs = SEED * 7 + 1;
-  const jitter = () => ((rs = (rs * 16807) % 2147483647) / 2147483647 - 0.5) * 3; // +-1.5 px clicks
-
-  const proj = (r, th, z) => R.project([r * Math.cos(th), r * Math.sin(th), z]);
-  const click = (p) => ({ x: (p.x + jitter()) / R.W, y: (p.y + jitter()) / R.H });
-
-  // calibrate on a frozen frame at t = 1
-  const tCal = 1.0;
-  const frame0 = R.render(tCal, (x) => sim.rotorAngle(x), (x) => sim.ball(x));
-  const phiCal = sim.rotorAngle(tCal);
-  const rPocket = (GEOM.rPocketIn + GEOM.rNumIn) / 2;
-  const clicks = {
-    trackPts: [0, 1, 2, 3, 4, 5, 6, 7].map((i) => click(proj(GEOM.rRim, (i / 8) * TAU + 0.3, 0))),
-    rotorPts: [0, 1, 2, 3, 4, 5].map((i) => click(proj(GEOM.rRotor, (i / 6) * TAU + 0.1, GEOM.zRotor))),
-    zeroPt: click(proj(rPocket, phiCal, GEOM.zRotor)),
-    nextPt: click(proj(rPocket, phiCal + TAU / 37, GEOM.zRotor)),
-  };
-  const cal = pipe.calibrate(clicks, R.W, R.H, frame0);
-  if (cal.error) throw new Error(cal.error);
-  const map = cal.map, d = cal.rotor;
-  const appAngle = (p) => { const n = map.toPlane(p.x, p.y); return Math.atan2(n.y, n.x); };
-  const appRotorAngle = (p) => { const n = map.toPlane(p.x, p.y); return Math.atan2(n.y - d.y, n.x - d.x); };
-
+  const pipe = new Pipeline({ profile, opts: { lockMode: args.lock || 'auto' } });
   const rows = [];
-  let t = 1.0 + 1 / FPS;
-  let nextLaunch = 2.5;
-  let spinIdx = 0;
-  let cur = null;
-  let procMs = 0, frames = 0;
-  const img = new Uint8ClampedArray(R.W * R.H * 4);
-  while (spinIdx < SPINS) {
-    if (t >= nextLaunch && !cur) {
+  let t = 0.5, nextLaunch = null, spinIdx = 0, cur = null;
+  let procMs = 0, frames = 0, found = 0, firstLock = null, relocks = 0, lastGen = -1, maxMs = 0;
+  const raw = new Uint8ClampedArray(R.W * R.H * 4), img = new Uint8ClampedArray(R.W * R.H * 4);
+  while (spinIdx < SPINS && t < 4000) {
+    if (nextLaunch !== null && t >= nextLaunch && !cur) {
       sim.launch(t);
-      cur = { truth: sim.traj, ballErr: [], rotorErr: [], seen: 0, rimFrames: 0, locked: null, result: null, tResultEvt: null, drop: null, events: [] };
-      nextLaunch = Infinity;
+      cur = { truth: sim.traj, rel: [], seen: 0, rimFrames: 0, locked: null, result: null, drop: null };
+      nextLaunch = null;
     }
-    R.render(t, (x) => sim.rotorAngle(x), (x) => sim.ball(x), img);
+    R.render(t, (x) => sim.rotorAngle(x), (x) => sim.ball(x), shake ? raw : img);
+    if (shake) shake.warp(raw, img, t);
     const t0 = performance.now();
-    const out = pipe.process(img, t);
-    procMs += performance.now() - t0; frames++;
-    // rotor tracking error
-    if (out.rotor.conf > 0.25) {
-      const tr = appRotorAngle(proj(rPocket, sim.rotorAngle(t), GEOM.zRotor));
-      if (cur) cur.rotorErr.push(wrapPi(out.rotor.phi - tr));
+    const out = pipe.process(img, R.W, R.H, t);
+    const dt = performance.now() - t0;
+    procMs += dt; frames++; if (dt > maxMs) maxMs = dt;
+    if (out.found) {
+      found++;
+      if (firstLock === null) { firstLock = t - 0.5; nextLaunch = t + 1.5; }
+      if (out.G.gen !== lastGen) { if (lastGen >= 0) relocks++; lastGen = out.G.gen; }
     }
     if (cur) {
       const b = sim.ball(t);
       if (b.phase === 'rim' && t > cur.truth.tLaunch + 0.2) {
         cur.rimFrames++;
-        if (out.ball.found) {
-          const ta = appAngle(proj(b.r, b.th, b.z + GEOM.ballR));
-          const e = wrapPi(out.ball.angle - ta);
-          if (Math.abs(e) < 0.3) { cur.ballErr.push(e); cur.seen++; }
+        if (out.found && out.ball.found) {
+          // ball angle relative to pocket 0, which does not depend on any frame convention
+          const app = pipe.engine.toTrack(out.ball).angle - out.rotor.phi;
+          const e = wrapPi(app + (b.th - sim.rotorAngle(t)));
+          if (Math.abs(e) < 0.4) { cur.rel.push(e); cur.seen++; }
         }
       }
       for (const ev of out.events) {
-        cur.events.push(ev.type);
         if (ev.type === 'lock') cur.locked = ev.locked;
         if (ev.type === 'drop') cur.drop = ev.t;
-        if (ev.type === 'result') { cur.result = ev; cur.tResultEvt = t; }
+        if (ev.type === 'result') cur.result = ev;
       }
       // give up on auto-reading 4 s after the ball settles: type it in like a person would
-      if (!cur.result && t > cur.truth.tSettle + 4) {
+      if (!cur.result && t > cur.truth.tSettle + 4 && pipe.engine) {
         const ev = pipe.engine.setResult(wheel.numberAt(cur.truth.pocket), t, [], 'manual');
         cur.result = ev.find((x) => x.type === 'result') || { source: 'none' };
         cur.manual = true;
@@ -108,34 +83,24 @@ function runCamera(camName) {
         const tru = String(wheel.numberAt(cur.truth.pocket));
         const L = cur.locked;
         const rec = pipe.engine.last && pipe.engine.last.record;
+        const mean = cur.rel.length ? cur.rel.reduce((a, c) => a + c, 0) / cur.rel.length : NaN;
         rows.push({
-          cam: camName, spin: spinIdx + 1,
-          truth: tru,
-          call: L ? L.top : '-',
-          exact: L ? L.top === tru : false,
-          win5: L ? L.window.includes(tru) : false,
-          pTrue: rec && rec.locked ? rec.locked.pTrue : null,
-          topP: L ? L.topP : null,
+          spin: spinIdx + 1, truth: tru, call: L ? L.top : '-',
+          exact: L ? L.top === tru : false, win5: L ? L.window.includes(tru) : false,
+          pTrue: rec && rec.locked ? rec.locked.pTrue : null, topP: L ? L.topP : null,
           dist: rec && rec.locked ? rec.locked.dist : null,
-          lead: L ? (cur.truth.tDrop - L.t) : null,
-          sinceLaunch: L ? L.t - cur.truth.tLaunch : null,
+          lead: L ? cur.truth.tDrop - L.t : null,
           dropErr: cur.drop ? cur.drop - cur.truth.tDrop : null,
-          auto: !cur.manual,
-          autoRight: !cur.manual && cur.result.number === tru,
-          ballRms: rms(cur.ballErr) * 180 / Math.PI,
-          ballSeen: cur.rimFrames ? cur.seen / cur.rimFrames : 0,
-          rotorRms: rms(cur.rotorErr) * 180 / Math.PI,
-          late: L ? L.late : null,
+          auto: !cur.manual, autoRight: !cur.manual && cur.result.number === tru,
+          relBias: mean * 180 / Math.PI, relRms: rms(cur.rel.map((e) => e - mean)) * 180 / Math.PI,
+          seen: cur.rimFrames ? cur.seen / cur.rimFrames : 0,
         });
-        spinIdx++;
-        cur = null;
-        nextLaunch = t + 2.0;
+        spinIdx++; cur = null; nextLaunch = t + 2.0;
       }
     }
     t += 1 / FPS;
-    if (t > 4000) break;
   }
-  return { rows, msPerFrame: procMs / frames, profile };
+  return { rows, ms: procMs / frames, maxMs, lockRate: found / frames, firstLock, relocks, profile, type: pipe.wheel.type };
 }
 
 function rms(a) { return a.length ? Math.sqrt(a.reduce((s, v) => s + v * v, 0) / a.length) : NaN; }
@@ -144,29 +109,27 @@ const f = (v, d = 1) => (v === null || v === undefined || Number.isNaN(v) ? '-' 
 const all = [];
 for (const cam of camList) {
   const t0 = Date.now();
-  const { rows, msPerFrame, profile } = runCamera(cam);
-  all.push(...rows);
-  console.log(`\n== camera ${cam}  (${((Date.now() - t0) / 1000).toFixed(0)} s, pipeline ${msPerFrame.toFixed(1)} ms/frame)`);
-  console.log('spin truth call  hit win5 pTrue  topP dist  lead  t@lock dropErr ballRms seen  rotorRms auto');
-  for (const r of rows) {
-    console.log(`${String(r.spin).padStart(4)} ${r.truth.padStart(5)} ${String(r.call).padStart(4)}  ${r.exact ? ' Y ' : ' . '} ${r.win5 ? ' Y  ' : ' .  '} ${f(r.pTrue * 100).padStart(5)} ${f(r.topP * 100).padStart(5)} ${String(r.dist ?? '-').padStart(4)} ${f(r.lead).padStart(5)} ${f(r.sinceLaunch).padStart(6)} ${f(r.dropErr, 2).padStart(7)} ${f(r.ballRms, 2).padStart(7)} ${f(r.ballSeen * 100, 0).padStart(4)}% ${f(r.rotorRms, 2).padStart(8)} ${r.auto ? (r.autoRight ? 'read ok' : 'READ WRONG') : 'typed'}`);
+  const r = runCamera(cam);
+  all.push(...r.rows);
+  console.log(`\n== camera ${cam}, shake ${SHAKE}: found the wheel in ${f(r.firstLock, 2)} s, read it as ${r.type}, locked ${f(r.lockRate * 100, 1)}% of frames, re-locks ${r.relocks}, ${f(r.ms)} ms/frame (worst ${f(r.maxMs, 0)}), ran ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+  console.log('spin truth call hit win5 pTrue  topP dist  lead dropErr  angleBias angleRms seen  result');
+  for (const x of r.rows) {
+    console.log(`${String(x.spin).padStart(4)} ${x.truth.padStart(5)} ${String(x.call).padStart(4)} ${x.exact ? ' Y ' : ' . '} ${x.win5 ? ' Y  ' : ' .  '} ${f(x.pTrue * 100).padStart(5)} ${f(x.topP * 100).padStart(5)} ${String(x.dist ?? '-').padStart(4)} ${f(x.lead).padStart(5)} ${f(x.dropErr, 2).padStart(7)} ${f(x.relBias, 2).padStart(9)} ${f(x.relRms, 2).padStart(8)} ${f(x.seen * 100, 0).padStart(4)}%  ${x.auto ? (x.autoRight ? 'read ok' : 'READ WRONG') : 'typed'}`);
   }
-  const pr = profile.priors();
-  console.log(`learned: drop speed ${(Math.exp(pr.lwc.mu) / TAU).toFixed(3)} rev/s (true ${(TRUTH.wc / TAU).toFixed(3)}), sd ${(pr.lwc.sd * 100).toFixed(1)}%  fwd sd ${(pr.fwd.sd / (TAU / 37)).toFixed(1)} pockets`);
+  const pr = r.profile.priors();
+  console.log(`learned: drop speed ${(Math.exp(pr.lwc.mu) / TAU).toFixed(3)} rev/s (true ${(TRUTH.wc / TAU).toFixed(3)}), landing spread ${(pr.fwd.sd / (TAU / 37)).toFixed(1)} pockets`);
 }
-const warm = all.filter((r) => r.spin > 3);
 const summ = (rs, label) => {
   const n = rs.length;
   if (!n) return;
   const ex = rs.filter((r) => r.exact).length, w5 = rs.filter((r) => r.win5).length;
   const pT = rs.map((r) => r.pTrue).filter(Number.isFinite);
-  const meanP = pT.reduce((a, b) => a + b, 0) / pT.length;
-  console.log(`${label.padEnd(22)} n=${n}  exact ${ex}/${n} (${(100 * ex / n).toFixed(0)}%, chance 2.7%)  5-window ${w5}/${n} (${(100 * w5 / n).toFixed(0)}%, chance 13.5%)  mean p(true) ${(meanP * 100).toFixed(1)}% (chance 2.7%)`);
+  console.log(`${label.padEnd(20)} n=${n}  exact ${ex}/${n} (${(100 * ex / n).toFixed(0)}%, chance 2.7%)  within 2: ${w5}/${n} (${(100 * w5 / n).toFixed(0)}%, chance 13.5%)  mean p(true) ${(100 * pT.reduce((a, b) => a + b, 0) / Math.max(1, pT.length)).toFixed(1)}%`);
 };
 console.log('\n== summary');
 summ(all, 'all spins');
 summ(all.filter((r) => r.spin <= 3), 'first 3 (cold)');
-summ(warm, 'spin 4+ (learned)');
+summ(all.filter((r) => r.spin > 3), 'spin 4+ (learned)');
 const autos = all.filter((r) => r.auto);
-console.log(`auto result reading: ${autos.filter((r) => r.autoRight).length}/${autos.length} correct, ${all.length - autos.length} needed typing`);
-console.log(`ball angle error ${f(rms(all.map((r) => r.ballRms)), 2)} deg rms, rotor ${f(rms(all.map((r) => r.rotorRms)), 2)} deg rms, drop timing error ${f(rms(all.map((r) => r.dropErr).filter(Number.isFinite)), 3)} s rms`);
+console.log(`results read by camera: ${autos.filter((r) => r.autoRight).length}/${autos.length} correct, ${all.length - autos.length} typed`);
+console.log(`ball-to-rotor angle: scatter ${f(rms(all.map((r) => r.relRms)), 2)} deg, offset ${f(rms(all.map((r) => r.relBias)), 2)} deg; ball seen ${f(100 * all.reduce((a, r) => a + r.seen, 0) / Math.max(1, all.length), 0)}%; drop timing ${f(rms(all.map((r) => r.dropErr).filter(Number.isFinite)), 2)} s`);

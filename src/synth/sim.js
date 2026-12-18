@@ -83,15 +83,18 @@ export class WheelSim {
     // fall: spiral down the track, maybe hit a deflector
     const tauF = Math.max(0.5, T.tauF + T.tauFsd * gauss(rng));
     const kick = T.kickSd * gauss(rng);
-    const fallTravel = dir * (wDrop * T.fallSpeedFrac * tauF + kick);
+    // The ball keeps its speed as it leaves the rim, then slows as it spirals down. Its
+    // angular speed is continuous at the drop (no jump): it ends the fall at q times the
+    // drop speed, so the average is fallSpeedFrac.
+    const q = 2 * T.fallSpeedFrac - 1;
+    const travelAt = (f) => dir * (wDrop * tauF * (f - 0.5 * (1 - q) * f * f) + kick * f * f);
+    const fallTravel = travelAt(1);
     const nF = Math.ceil(tauF / dt);
     const rLand = (GEOM.rPocketIn + GEOM.rNumIn) / 2;
     for (let i = 1; i <= nF; i++) {
       const f = i / nF;
       const e = f * f * (3 - 2 * f);
-      // speed fades as it falls: travel follows an ease-out curve
-      const tr = 1 - (1 - f) * (1 - f);
-      pts.push({ t: tDrop + f * tauF, r: rBall + (rLand - rBall) * e, th: thetaD + fallTravel * tr, phase: 'fall' });
+      pts.push({ t: tDrop + f * tauF, r: rBall + (rLand - rBall) * e, th: thetaD + travelAt(f), phase: 'fall' });
     }
     const tLand = tDrop + tauF;
     const thLand = thetaD + fallTravel;
@@ -110,7 +113,7 @@ export class WheelSim {
       const hop = Math.abs(Math.sin(f * 9)) * (1 - f) * 0.012;
       pts.push({ t: tb, r: rLand + hop, psi, phase: 'bounce' });
     }
-    const pocket = ((kFinal % this.N) + this.N) % this.N;
+    const pocket = (((-kFinal) % this.N) + this.N) % this.N; // numbering runs clockwise
     this.traj = { pts, tLaunch: t, tDrop, tLand, tSettle: tLand + settle, dir, pocket, psiFinal, thetaD, wDrop, alpha, beta, w0, th0, dt };
     this.history.push(this.traj);
     return this.traj;

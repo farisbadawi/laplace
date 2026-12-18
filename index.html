@@ -3,157 +3,142 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0A1626">
+  <meta name="theme-color" content="#0B2F23">
   <title>Laplace: live roulette prediction</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%2362D2EE' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%23E5B54C' stroke-width='2'/%3E%3Ccircle cx='25' cy='10' r='2.6' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230B2F23'/%3E%3Ccircle cx='16' cy='16' r='9.5' fill='none' stroke='%23F3EEDD' stroke-width='1.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6' fill='%23F3EEDD'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <header class="bar">
-    <div class="brand">
-      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><circle class="inner" cx="16" cy="16" r="7"/><circle class="ball" cx="25" cy="10" r="2.6"/></svg>
-      <span class="name">Laplace</span>
-      <span class="tag">watches a roulette wheel and calls the pocket before the ball drops</span>
-    </div>
-    <nav class="controls" aria-label="Controls">
-      <div class="seg" role="group" aria-label="Video source">
-        <button type="button" data-source="camera" aria-pressed="false">Camera</button>
-        <button type="button" data-source="file" aria-pressed="false">Video file</button>
-        <button type="button" data-source="sim" aria-pressed="false">Simulator</button>
-      </div>
-      <select id="cameraSelect" aria-label="Camera" hidden></select>
-      <button type="button" id="calibrateBtn" class="btn" disabled>Calibrate</button>
-      <button type="button" id="settingsBtn" class="btn ghost" aria-haspopup="dialog">Settings</button>
+  <header class="top">
+    <a class="wordmark" href="./" aria-label="Laplace">Laplace</a>
+    <nav class="sources" aria-label="Video source">
+      <button type="button" data-source="camera" aria-pressed="false">Camera</button>
+      <button type="button" data-source="file" aria-pressed="false">Video</button>
+      <button type="button" data-source="sim" aria-pressed="false">Simulator</button>
     </nav>
+    <div class="top-actions">
+      <select id="cameraSelect" aria-label="Camera" hidden></select>
+      <button type="button" id="settingsBtn" class="text-btn" aria-haspopup="dialog">Settings</button>
+    </div>
   </header>
 
-  <main class="stage">
-    <section class="panel live" aria-label="Camera">
-      <div class="panel-head">
-        <span class="rec" id="recDot" aria-hidden="true"></span>
-        <span class="head-title">Live</span>
-        <span class="head-sub" id="sourceLabel">no source yet</span>
-      </div>
-      <div class="viewport" id="liveViewport">
+  <main class="layout">
+    <section class="stage" aria-label="Camera">
+      <div class="view" id="liveView">
         <canvas id="viewCanvas"></canvas>
         <video id="video" playsinline muted hidden></video>
-        <div class="brackets" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 
-        <div class="start" id="startPrompt">
-          <p class="start-lead">Point a camera at the wheel so you can see the whole ball track.</p>
-          <button type="button" class="btn primary big" id="startCameraBtn">Start camera</button>
-          <p class="start-alt">No wheel handy? <button type="button" class="link" id="startSimBtn">Try the simulator</button></p>
+        <div class="intro" id="intro">
+          <h1>Point a camera at a roulette wheel.</h1>
+          <p>Laplace finds the wheel by itself, follows the ball, and calls the pocket before it drops. No setup, and you can hold the phone in your hand.</p>
+          <div class="intro-actions">
+            <button type="button" class="btn solid" id="startCameraBtn">Start camera</button>
+            <button type="button" class="btn" id="startSimBtn">Watch the simulator</button>
+          </div>
         </div>
 
-        <p class="pill" id="liveStatus" role="status">Start a source to begin</p>
-      </div>
-      <div class="calib" id="calibPanel" hidden>
-        <ol class="steps" id="calibSteps" aria-label="Calibration steps"></ol>
-        <p class="calib-title" id="calibTitle"></p>
-        <p class="calib-hint" id="calibHint"></p>
-        <p class="calib-error" id="calibError" role="alert"></p>
-        <div class="calib-actions">
-          <button type="button" class="btn ghost" id="calibUndo">Undo</button>
-          <button type="button" class="btn ghost" id="calibCancel">Cancel</button>
-          <button type="button" class="btn primary" id="calibNext" disabled>Next</button>
+        <p class="lockline" id="lockLine" role="status"><span class="lockdot" id="lockDot"></span><span id="lockText">No camera yet</span></p>
+        <p class="tip" id="tip" hidden></p>
+
+        <div class="assist" id="assist" hidden>
+          <p id="assistText">Tap 5 or more spots around the ring of numbers.</p>
+          <div class="assist-actions">
+            <button type="button" class="text-btn" id="assistUndo">Undo</button>
+            <button type="button" class="text-btn" id="assistCancel">Cancel</button>
+            <button type="button" class="btn solid small" id="assistDone" disabled>Find it</button>
+          </div>
         </div>
       </div>
-
+      <div class="understage">
+        <span id="sourceLabel">No source</span>
+        <span class="spacer"></span>
+        <button type="button" class="text-btn" id="assistBtn" hidden>Help it find the wheel</button>
+        <button type="button" class="text-btn" id="relockBtn" hidden>Find the wheel again</button>
+      </div>
     </section>
 
-    <section class="panel twin" aria-label="Simulation and prediction">
-      <div class="panel-head">
-        <svg class="mark small" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><circle class="inner" cx="16" cy="16" r="7"/><circle class="ball" cx="25" cy="10" r="2.6"/></svg>
-        <span class="head-title">Laplace</span>
-        <span class="head-sub">video to roulette prediction</span>
-      </div>
-      <div class="viewport" id="twinViewport">
-        <canvas id="twinCanvas"></canvas>
-
-        <div class="card" id="predCard" data-mode="idle" aria-live="polite">
-          <p class="card-head" id="cardHead">Waiting for a spin</p>
-          <div class="card-main">
-            <div class="tile" id="cardTile" data-color="none">?</div>
-            <div class="card-text">
-              <p class="card-number" id="cardNumber">No call yet</p>
-              <p class="card-prob" id="cardProb">Calibrate, then spin the wheel</p>
-            </div>
-          </div>
-          <div class="nb" id="cardNeighbours" aria-label="Predicted section"></div>
-          <p class="card-foot" id="cardFoot"></p>
-          <form class="result-form" id="resultForm" hidden>
-            <p class="result-note" id="resultLabel">Where did it land?</p>
-            <div class="result-row">
-              <label for="resultInput">Landed on</label>
-              <input id="resultInput" inputmode="numeric" autocomplete="off" maxlength="2" placeholder="0 to 36">
-              <button type="submit" class="btn primary">Save</button>
-            </div>
-          </form>
+    <section class="table" aria-label="Prediction">
+      <div class="call" id="call" data-mode="idle" aria-live="polite">
+        <div class="call-box" id="callBox" data-color="none"><span id="callNum"></span></div>
+        <div class="call-text">
+          <p class="call-state" id="callState">Waiting for a wheel</p>
+          <p class="call-main" id="callMain">No call yet</p>
+          <p class="call-sub" id="callSub">Start the camera or the simulator</p>
         </div>
-
-        <dl class="readouts" id="readouts">
-          <div><dt>Ball</dt><dd id="roBall">0.00 rev/s</dd></div>
-          <div><dt>Rotor</dt><dd id="roRotor">0.00 rev/s</dd></div>
-        </dl>
-        <p class="pill right" id="twinStatus" role="status">Not calibrated</p>
       </div>
+      <div class="section" id="section" aria-label="Called section"></div>
+      <form class="landed" id="resultForm" hidden>
+        <label for="resultInput" id="resultLabel">Landed on</label>
+        <input id="resultInput" inputmode="numeric" autocomplete="off" maxlength="2" placeholder="0 to 36">
+        <button type="submit" class="btn solid small">Save</button>
+        <span class="landed-note" id="resultNote"></span>
+      </form>
+
+      <div class="twin"><canvas id="twinCanvas" aria-label="Live model of the wheel with the chance of each pocket"></canvas></div>
+
+      <dl class="meters">
+        <div><dt>Ball</dt><dd id="mBall">-</dd></div>
+        <div><dt>Rotor</dt><dd id="mRotor">-</dd></div>
+        <div><dt>Drop in</dt><dd id="mDrop">-</dd></div>
+        <div><dt>Wheel</dt><dd id="mWheel">-</dd></div>
+      </dl>
     </section>
   </main>
 
-  <section class="strip" aria-label="Details">
-    <div class="cell wide">
+  <section class="ledger" aria-label="Details">
+    <div class="col wide">
       <h2>Confidence this spin</h2>
-      <canvas id="confChart" aria-label="Probability of the called pocket over time"></canvas>
-      <p class="legend"><span class="sw brass"></span>Called pocket <span class="sw cyan"></span>Called pocket and two neighbours each side <span class="sw white"></span>The pocket that won <span class="sw dash"></span>Pure chance</p>
+      <canvas id="confChart" aria-label="Chance given to the called pocket over time"></canvas>
+      <p class="key"><i class="k brass"></i>called pocket <i class="k ivory"></i>called section <i class="k white"></i>the winner <i class="k dash"></i>pure chance</p>
     </div>
-    <div class="cell">
-      <h2>Measurements</h2>
-      <dl class="kv" id="measure"></dl>
+    <div class="col">
+      <h2>Tracking</h2>
+      <dl class="rows" id="tracking"></dl>
     </div>
-    <div class="cell">
+    <div class="col">
       <h2>This wheel</h2>
-      <dl class="kv" id="learned"></dl>
-      <button type="button" class="link small" id="forgetBtn">Forget this wheel</button>
+      <dl class="rows" id="learned"></dl>
+      <button type="button" class="text-btn small" id="forgetBtn">Forget this wheel</button>
     </div>
-    <div class="cell">
+    <div class="col">
       <h2>Score</h2>
-      <dl class="kv" id="score"></dl>
+      <dl class="rows" id="score"></dl>
     </div>
   </section>
 
   <footer class="foot">
-    <p>Keys: <kbd>Space</kbd> lock the call now, <kbd>C</kbd> calibrate, <kbd>Esc</kbd> cancel the spin, digits then <kbd>Enter</kbd> to type a result.</p>
+    <p>Space locks the call now. Esc cancels a spin. Type digits then Enter to give a result.</p>
   </footer>
 
   <dialog id="settings" aria-labelledby="settingsTitle">
     <form method="dialog" class="settings">
       <h2 id="settingsTitle">Settings</h2>
-      <label>Wheel type
-        <select id="setWheel">
-          <option value="european">European (single 0)</option>
-          <option value="american">American (0 and 00)</option>
-        </select>
-      </label>
-      <label>Wheel size, used before any practice spins
-        <select id="setPreset"></select>
-      </label>
       <label>When to lock the call
         <select id="setLock">
-          <option value="auto">Automatically, a few seconds before the drop</option>
+          <option value="auto">A few seconds before the drop</option>
           <option value="early">A fixed time after the launch</option>
           <option value="manual">Only when I press Space</option>
         </select>
       </label>
-      <label class="inline" id="lockLeadRow">Seconds before the drop
+      <label id="lockLeadRow">Seconds before the drop
         <input id="setLockLead" type="number" min="1" max="8" step="0.5">
       </label>
-      <label class="inline" id="lockAfterRow">Seconds after the launch
+      <label id="lockAfterRow">Seconds after the launch
         <input id="setLockAfter" type="number" min="1.5" max="10" step="0.5">
+      </label>
+      <label>Wheel size, a starting guess before any spins are seen
+        <select id="setPreset"></select>
       </label>
       <label class="check"><input id="setVoice" type="checkbox"> Read the call aloud</label>
       <label class="check"><input id="setGhosts" type="checkbox"> Show possible ball paths</label>
       <fieldset>
         <legend>Simulator</legend>
+        <label>Wheel
+          <select id="setSimType">
+            <option value="european">European, single 0</option>
+            <option value="american">American, 0 and 00</option>
+          </select>
+        </label>
         <label>Camera angle
           <select id="setSimCam">
             <option value="high">High, looking down</option>
@@ -164,11 +149,12 @@
         <label>Wheel behaviour
           <select id="setSimTruth">
             <option value="real">Realistic bounces</option>
-            <option value="ideal">Tidy physics (shows the method working)</option>
+            <option value="ideal">Tidy physics, shows the method working</option>
           </select>
         </label>
+        <label class="check"><input id="setSimShake" type="checkbox"> Hand-held camera shake</label>
       </fieldset>
-      <div class="settings-actions"><button class="btn primary" value="ok">Done</button></div>
+      <div class="settings-actions"><button class="btn solid" value="ok">Done</button></div>
     </form>
   </dialog>
 

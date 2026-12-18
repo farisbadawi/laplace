@@ -20,7 +20,20 @@ const KEY = 'laplace.profile.v1';
 
 // Unknown mean, unknown spin-to-spin spread. Returns the predictive mean and spread for
 // the next spin. sd0: how unsure the cold guess is; spread0: expected spin-to-spin spread.
+// Drop spins that sit far from the rest (a mistimed drop, a mistyped result): one bad spin
+// must not drag what was learned from the good ones.
+function trim(values) {
+  if (values.length < 5) return values;
+  const s = [...values].sort((a, b) => a - b);
+  const med = s[s.length >> 1];
+  const dev = s.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
+  const mad = dev[dev.length >> 1] * 1.4826 + 1e-3;
+  const kept = values.filter((v) => Math.abs(v - med) < 3.5 * mad);
+  return kept.length >= 3 ? kept : values;
+}
+
 export function learnGaussian(values, mu0, sd0, spread0, nu0 = 2) {
+  values = trim(values);
   const n = values.length;
   if (n === 0) return { mu: mu0, sd: Math.hypot(sd0, spread0), sdMean: sd0, n };
   const mean = values.reduce((s, v) => s + v, 0) / n;
@@ -120,7 +133,8 @@ export class WheelProfile {
   }
 
   stats() {
-    const scored = this.spins.filter((s) => s.result !== undefined && s.result !== null && s.locked);
+    // only calls made before the ball dropped count
+    const scored = this.spins.filter((s) => s.result !== undefined && s.result !== null && s.locked && !s.locked.late);
     const exact = scored.filter((s) => s.locked.top === s.result).length;
     const near = scored.filter((s) => s.locked.window && s.locked.window.includes(s.result)).length;
     const pTrue = scored.map((s) => s.locked.pTrue).filter(Number.isFinite);

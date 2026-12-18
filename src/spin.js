@@ -6,6 +6,7 @@
 // wheel profile learns from it.
 
 import { fitBall, fitRotor, ballAt } from './physics.js';
+import { fitCircle } from './geometry.js';
 import { predict } from './predictor.js';
 import { TAU, wrapPi } from './wheel.js';
 
@@ -18,7 +19,7 @@ export const DEFAULT_OPTS = {
   minTrack: 1.2, // never lock before this much tracking
   samples: 3000,
   fitEvery: 0.15,
-  dropDelta: 0.04,
+  dropDelta: 0.07, // ball this far (fraction of the rim radius) inside the rim, for several frames = it has left
 };
 
 export class SpinEngine {
@@ -34,6 +35,7 @@ export class SpinEngine {
     this.last = null; // last finished spin
     this.seed = 1;
     this.rotorFit = null;
+    this.track = null; // rim circle {x, y, r} in rotor radii, learned from the ball
   }
 
   // What the ball tracker should look for this frame.
@@ -46,13 +48,85 @@ export class SpinEngine {
     return { angle: s.thetaRef + s.dir * u, gate };
   }
 
+  // The ball rolls on a circle (the rim) whose centre is not quite the rotor's centre in the
+  // picture, because the rim sits higher. That circle is learned from the ball itself.
+  // Until it is known, angles are taken about the rotor centre.
+  toTrack(ball) {
+    if (!ball) return ball;
+    const c = this.track;
+    const one = (b) => {
+      if (!c) return { ...b, px: b.x, py: b.y };
+      const dx = b.x - c.x, dy = b.y - c.y;
+      let a = Math.atan2(dy, dx);
+      if (a < 0) a += TAU;
+      return { ...b, px: b.x, py: b.y, angle: a, rho: Math.hypot(dx, dy) / c.r };
+    };
+    const out = ball.found ? one(ball) : { ...ball };
+    out.cands = (ball.cands || (ball.found ? [ball] : [])).map(one);
+    return out;
+  }
+
+  // Fit the rim circle to this spin's ball positions, then re-express the spin in it.
+  refitTrack() {
+    const s = this.spin;
+    const n = s.px.length;
+    if (n < 30) return;
+    const seen = new Uint8Array(12);
+    for (let i = 0; i < n; i++) seen[Math.floor((((s.th[i] % TAU) + TAU) % TAU) / (TAU / 12)) % 12] = 1;
+    // need most of a lap (from a low camera the near rim hides part of every lap)
+    if (seen.reduce((a, b) => a + b, 0) < 7) return;
+    const pts = [];
+    for (let i = 0; i < n; i++) pts.push({ x: s.px[i], y: s.py[i] });
+    const c = fitCircle(pts);
+    // the rim looks more off-centre the lower the camera is, but never wildly so
+    if (!c || c.r < 1.02 || c.r > 2.2 || Math.hypot(c.x, c.y) > 0.6) return;
+    let ss = 0;
+    for (const p of pts) ss += (Math.hypot(p.x - c.x, p.y - c.y) - c.r) ** 2;
+    if (Math.sqrt(ss / n) > 0.03 * c.r) return;
+    const prev = this.track;
+    this.track = prev ? { x: 0.5 * (prev.x + c.x), y: 0.5 * (prev.y + c.y), r: 0.5 * (prev.r + c.r) } : c;
+    // recompute angles and laps about the new centre, keeping each step's lap count
+    const k = this.track;
+    const th = new Array(n), rho = new Array(n), u = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const dx = s.px[i] - k.x, dy = s.py[i] - k.y;
+      th[i] = Math.atan2(dy, dx);
+      if (th[i] < 0) th[i] += TAU;
+      rho[i] = Math.hypot(dx, dy) / k.r;
+    }
+    u[0] = 0;
+    for (let i = 1; i < n; i++) {
+      const dOld = s.u[i] - s.u[i - 1];
+      u[i] = u[i - 1] + dOld + wrapPi(s.dir * (th[i] - th[i - 1]) - dOld);
+    }
+    s.th = th; s.rho = rho; s.u = u; s.thetaRef = th[0];
+    s.rimRho.fill(0); s.rimCnt.fill(0);
+    for (let i = 0; i < n; i++) {
+      const rb = this.visBin(th[i]), m = Math.min(s.rimCnt[rb], 15);
+      s.rimRho[rb] = (s.rimRho[rb] * m + rho[i]) / (m + 1);
+      s.rimCnt[rb]++;
+    }
+    s.fit = null; // refit physics from scratch on the corrected angles
+    s.trackFitT = s.t[n - 1];
+  }
+
   visBin(angle) {
     return Math.floor((((angle % TAU) + TAU) % TAU) / (TAU / VIS_BINS)) % VIS_BINS;
   }
 
+  // Is the physics fit believable right now? With little or jittery data it can run away
+  // (for example deciding the ball has stopped). The speed measured directly from the last
+  // few sightings is the sanity check.
+  fitOk(t) {
+    const s = this.spin;
+    if (!s || !s.fit || t - s.fit.t0 <= 0) return false;
+    const w = ballAt(s.fit, t).w;
+    return w > 0.6 * s.wEst && w < 1.6 * s.wEst;
+  }
+
   predictU(t) {
     const s = this.spin;
-    if (s.fit && t - s.fit.t0 > 0) return ballAt(s.fit, t).u;
+    if (this.fitOk(t)) return ballAt(s.fit, t).u;
     const n = s.t.length;
     return s.u[n - 1] + s.wEst * (t - s.t[n - 1]);
   }
@@ -60,8 +134,7 @@ export class SpinEngine {
   currentW(t) {
     const s = this.spin;
     if (!s) return 0;
-    if (s.fit) return ballAt(s.fit, t).w;
-    return s.wEst;
+    return this.fitOk(t) ? ballAt(s.fit, t).w : s.wEst;
   }
 
   // ---- main update ----------------------------------------------------------
@@ -69,9 +142,12 @@ export class SpinEngine {
   update(t, rotor, ball, pocket) {
     const events = [];
     this.addRotor(t, rotor);
+    ball = this.toTrack(ball);
+    this.recent.push({ t, c: ball && ball.cands ? ball.cands : [] });
+    while (this.recent.length && t - this.recent[0].t > 0.7) this.recent.shift();
     if (this.state === 'idle') this.idleStep(t, ball, events);
     else if (this.state === 'tracking') this.trackStep(t, ball, events);
-    else if (this.state === 'dropped') this.droppedStep(t, pocket, events);
+    else if (this.state === 'dropped') this.droppedStep(t, pocket, events, ball);
     return events;
   }
 
@@ -99,22 +175,73 @@ export class SpinEngine {
     return this.rotorFit ? this.rotorFit.w : 0;
   }
 
-  idleStep(t, ball, events) {
-    if (ball && ball.found) this.recent.push({ t, a: ball.angle, rho: ball.rho });
-    while (this.recent.length && t - this.recent[0].t > 0.6) this.recent.shift();
-    const r = this.recent;
-    if (r.length < 6) return;
-    // unwrap consecutive detections and check for steady circular motion
+  // Each frame offers several bright candidates (the ball, plus the odd reflection). The
+  // ball is the one that moves steadily round the wheel: take two sightings a moment apart,
+  // assume a speed, and count how many recent frames agree with it.
+  findMovingTrack(t, cands, minShare = 0.55) {
+    const R = this.recent;
+    if (R.length < 8 || !cands.length) return null;
+    let best = null;
+    for (const cn of cands) {
+      for (let i = 0; i < R.length - 1; i++) {
+        const dt = t - R[i].t;
+        if (dt < 0.1 || dt > 0.3) continue;
+        for (const co of R[i].c) {
+          if (Math.abs(cn.rho - co.rho) > 0.1 * cn.rho) continue;
+          const w = wrapPi(cn.angle - co.angle) / dt;
+          // anything from a slow final lap (0.08 rev/s) to a hard launch (6 rev/s)
+          if (Math.abs(w) < 0.08 * TAU || Math.abs(w) > 6 * TAU) continue;
+          const pts = [];
+          for (const fr of R) {
+            const age = t - fr.t;
+            const pa = cn.angle - w * age;
+            let pick = null, pe = 0.09 + 0.04 * Math.abs(w) * age;
+            for (const c of fr.c) {
+              const e = Math.abs(wrapPi(c.angle - pa));
+              if (e < pe && Math.abs(c.rho - cn.rho) < 0.1 * cn.rho) { pe = e; pick = c; }
+            }
+            if (pick) pts.push({ t: fr.t, a: pick.angle, rho: pick.rho, px: pick.px, py: pick.py });
+          }
+          // enough agreeing frames, and bunched up: six of them inside a third of a second.
+          // (Scattered reflections can line up by chance; a real ball is seen frame after frame.)
+          if (pts.length < Math.max(6, minShare * R.length)) continue;
+          if (t - pts[pts.length - 6].t > 0.34) continue;
+          if (!best || pts.length > best.pts.length) best = { pts, w, head: cn };
+        }
+      }
+    }
+    if (!best) return null;
+    const r = best.pts;
+    if (Math.abs(best.w) * (r[r.length - 1].t - r[0].t) < 0.2) return null; // must actually travel
+    return best;
+  }
+
+  // Rebuild the current spin's ball data from a freshly found track.
+  restartFrom(mt) {
+    const s = this.spin, r = mt.pts;
     const un = [r[0].a];
     for (let i = 1; i < r.length; i++) un.push(un[i - 1] + wrapPi(r[i].a - r[i - 1].a));
-    const lf = linfit(r.map((x) => x.t), un);
-    const w = lf.b;
-    if (Math.abs(w) < 0.25 * TAU || Math.abs(w) > 6 * TAU || lf.rms > 0.12) return;
-    // every step must go the same way
-    let mono = 0;
-    for (let i = 1; i < un.length; i++) if (Math.sign(un[i] - un[i - 1]) === Math.sign(w)) mono++;
-    if (mono < un.length - 2) return;
-    this.startSpin(r, un, w, events);
+    s.thetaRef = un[0];
+    s.t = r.map((p) => p.t); s.u = un.map((a) => s.dir * (a - un[0]));
+    s.th = r.map((p) => p.a); s.rho = r.map((p) => p.rho);
+    s.px = r.map((p) => p.px); s.py = r.map((p) => p.py);
+    s.wEst = Math.abs(mt.w); s.fit = null; s.pred = s.locked ? s.pred : null;
+    s.lowRho = 0; s.lostVis = 0; s.pending = null; s.trackFitT = -1;
+    s.rimRho.fill(0); s.rimCnt.fill(0);
+    for (let i = 0; i < r.length; i++) {
+      const rb = this.visBin(s.th[i]), m = Math.min(s.rimCnt[rb], 15);
+      s.rimRho[rb] = (s.rimRho[rb] * m + s.rho[i]) / (m + 1);
+      s.rimCnt[rb]++;
+    }
+  }
+
+  idleStep(t, ball, events) {
+    const best = this.findMovingTrack(t, ball && ball.cands ? ball.cands : []);
+    if (!best) return;
+    const r = best.pts;
+    const un = [r[0].a];
+    for (let i = 1; i < r.length; i++) un.push(un[i - 1] + wrapPi(r[i].a - r[i - 1].a));
+    this.startSpin(r, un, best.w, events);
   }
 
   startSpin(r, un, w, events) {
@@ -122,15 +249,16 @@ export class SpinEngine {
     const thetaRef = un[0];
     const s = {
       tStart: r[0].t, dir, thetaRef,
-      t: [], u: [], th: [], rho: [],
+      t: [], u: [], th: [], rho: [], px: [], py: [], trackFitT: -1,
       wEst: Math.abs(w), fit: null, pred: null, lastFitT: -1,
       locked: null, timeline: [], snapshots: [], lowRho: 0, rhoRim: null,
-      visPass: new Float32Array(VIS_BINS), visHit: new Float32Array(VIS_BINS), lostVis: 0,
+      visPass: new Float32Array(VIS_BINS), visHit: new Float32Array(VIS_BINS), lostVis: 0, totalSeen: r.length,
       rimRho: new Float32Array(VIS_BINS), rimCnt: new Float32Array(VIS_BINS),
       priors: this.profile.priors(), seed: this.seed++,
     };
     for (let i = 0; i < r.length; i++) {
       s.t.push(r[i].t); s.u.push(dir * (un[i] - thetaRef)); s.th.push(r[i].a); s.rho.push(r[i].rho);
+      s.px.push(r[i].px); s.py.push(r[i].py);
     }
     this.spin = s;
     this.state = 'tracking';
@@ -148,26 +276,69 @@ export class SpinEngine {
     const vb = this.visBin(hint.angle);
     s.visPass[vb] += 1;
     let seen = false;
-    if (ball && ball.found) {
-      const err = wrapPi(ball.angle - hint.angle);
+    let err = ball && ball.found ? wrapPi(ball.angle - hint.angle) : null;
+    // The prediction can drift while the ball is out of sight (a blind stretch of rim, a
+    // jolt). If something is plainly rolling round the wheel our way, that is the ball:
+    // pick it up again wherever it is.
+    if ((err === null || Math.abs(err) >= hint.gate) && t - lastT > 0.25) {
+      const mt = this.findMovingTrack(t, ball && ball.cands ? ball.cands : [], 0);
+      // the ball cannot change direction or suddenly go much faster or slower
+      const ratio = mt ? Math.abs(mt.w) / Math.max(0.2, s.wEst) : 0;
+      if (mt && Math.sign(mt.w) === s.dir && ratio > 0.5 && ratio < 2) {
+        if (s.t.length < 45) {
+          // little history, and it did not predict where the ball is: start over from the
+          // fresh sightings instead of patching them onto data we no longer trust
+          this.restartFrom(mt);
+          return;
+        }
+        ball = mt.head;
+        err = wrapPi(ball.angle - hint.angle);
+        s.wEst = Math.abs(mt.w);
+        s.fit = null;
+        hint.gate = Math.PI; // accept it: nearest lap to the prediction
+      }
+    }
+    if (ball && ball.found && err !== null) {
       if (Math.abs(err) < hint.gate) {
         seen = true;
         s.visHit[vb] += 1;
         const uPred = this.predictU(t);
         const uNew = uPred + s.dir * err;
-        // speed estimate from recent points before the physics fit is ready
+        // Speed from recent sightings. Median of several slopes, so a stray reflection
+        // accepted as the ball cannot drag the estimate.
         const n = s.t.length;
-        if (n > 0) {
-          const k = Math.max(0, n - 8);
-          const dt = t - s.t[k];
-          if (dt > 0.05) s.wEst = 0.5 * s.wEst + 0.5 * ((uNew - s.u[k]) / dt);
+        if (n >= 6) {
+          const sl = [];
+          for (let i = Math.max(0, n - 12); i + 3 < n; i++) {
+            const dt = s.t[i + 3] - s.t[i];
+            if (dt > 0.03) sl.push((s.u[i + 3] - s.u[i]) / dt);
+          }
+          if (t - s.t[n - 3] > 0.03) sl.push((uNew - s.u[n - 3]) / (t - s.t[n - 3]));
+          if (sl.length >= 3) {
+            sl.sort((a, b) => a - b);
+            s.wEst = 0.5 * s.wEst + 0.5 * Math.max(0.2, sl[sl.length >> 1]);
+          }
         }
         s.t.push(t); s.u.push(uNew); s.th.push(ball.angle); s.rho.push(ball.rho);
+        s.px.push(ball.px); s.py.push(ball.py);
+        s.totalSeen++;
         // Rim radius, learned per slice of the track: from a low camera the rim covers part
         // of the ball on the near side, so the ball looks further in there than elsewhere.
         const rb = this.visBin(ball.angle);
-        const base = s.rimCnt[rb] >= 3 ? s.rimRho[rb] : null;
-        if (base !== null && ball.rho < base - this.opts.dropDelta) s.lowRho++;
+        const nn0 = s.t.length;
+        let low = false;
+        if (s.rimCnt[rb] >= 3) {
+          // this slice of the rim has been seen before: has the ball come inside it?
+          low = ball.rho < s.rimRho[rb] * (1 - this.opts.dropDelta);
+        } else if (nn0 >= 10) {
+          // First lap: no rim radius known here yet. The radius swings naturally round a lap
+          // (the rim looks off-centre from the rotor), by at most about 0.2 rotor radii. A
+          // drop is an inward slide bigger than that swing could give over the angle covered.
+          const j = nn0 - 9;
+          const dec = s.rho[j] - ball.rho, dth = Math.abs(uNew - s.u[j]);
+          if (dec > 0.4 * Math.sin(Math.min(Math.PI / 2, dth / 2)) + 0.06 * s.rho[j]) { low = true; s.lowRho = Math.max(s.lowRho, 3); }
+        }
+        if (low) s.lowRho++;
         else {
           s.lowRho = 0;
           const n = Math.min(s.rimCnt[rb], 15);
@@ -179,47 +350,76 @@ export class SpinEngine {
     const tracked = t - s.tStart;
     // Ball left the rim? Missing frames only count where the camera can normally see the
     // track: a low camera loses the ball behind the near rim every lap, which is not a drop.
-    const visible = s.visPass[vb] < 4 || s.visHit[vb] / s.visPass[vb] > 0.3;
+    // "visible" means proven: the ball has been seen in this slice on earlier passes.
+    // Slices not yet proven either way do not count against it.
+    const visible = s.visPass[vb] >= 4 && s.visHit[vb] / s.visPass[vb] > 0.3;
     if (seen) s.lostVis = 0;
     else if (visible) s.lostVis += dtF;
     const w = Math.max(0.3, this.currentW(t));
     const lostFor = t - s.t[s.t.length - 1];
     const firstLap = tracked < (1.2 * TAU) / Math.max(1, s.wEst);
-    const lost = firstLap ? lostFor > Math.max(0.6, (0.55 * TAU) / w) : (s.lostVis > 0.35 || lostFor > (1.05 * TAU) / w);
-    if (s.lowRho >= 3 || lost) {
-      if (tracked < 1.0 || s.t.length < 15) {
-        // false start (a hand, a flicker): forget it
+    // a "ball" that has stopped advancing is a reflection we latched onto, not the ball
+    let stalled = false;
+    const nn = s.t.length;
+    if (nn > 12 && s.t[nn - 1] - s.t[nn - 12] > 0.3) stalled = s.u[nn - 1] - s.u[nn - 12] < 0.04;
+    // give up after half a lap unseen (first lap) but never wait longer than 1.5 s
+    const lost = stalled || (firstLap ? lostFor > Math.min(1.5, Math.max(0.6, (0.55 * TAU) / w)) : (s.lostVis > 0.35 || lostFor > Math.min(2.5, (1.05 * TAU) / w)));
+    if ((s.lowRho >= 4 || lost) && !s.pending) {
+      if (tracked < 0.5 || s.totalSeen < 10) {
+        // false start (a hand, a flicker): forget it. A ball that was really followed and
+        // then drops quickly still gets its result read, with or without a call.
         this.spin = null;
         this.state = 'idle';
         events.push({ type: 'spin-abort' });
         return;
       }
-      // drop time: when it was last seen on the rim. Detection needs the ball to be clearly
+      // It looks like the ball has left the rim. Detection needs the ball to be clearly
       // inside the rim, so walk back to where it first started to slide inward.
       let k = s.t.length - 1;
-      if (s.lowRho >= 3) {
-        k = s.t.length - s.lowRho - 1;
-        while (k > 10 && s.rho[k] < s.rimRho[this.visBin(s.th[k])] - 0.012) k--;
+      const byRadius = s.lowRho >= 4;
+      if (byRadius) {
+        k = Math.max(10, s.t.length - s.lowRho - 1);
+        const known = (i) => s.rimCnt[this.visBin(s.th[i])] >= 3;
+        // back to where it was still at the rim radius, or (first lap) to where the slide began
+        for (let steps = 0; k > 10 && steps < 20; steps++) {
+          if (known(k) ? s.rho[k] < s.rimRho[this.visBin(s.th[k])] * 0.975 : s.rho[k - 1] > s.rho[k] + 0.004) k--;
+          else break;
+        }
       }
-      // strip low-rho points from the rim data
-      if (s.lowRho >= 3) {
-        s.t.length = s.u.length = s.th.length = s.rho.length = k + 1;
-      }
-      s.tDrop = s.t[k];
-      s.dropBy = s.lowRho >= 3 ? 'radius' : 'lost';
-      this.refit(s.tDrop);
-      if (!s.locked) this.lock(s.tDrop, true, events);
-      this.state = 'dropped';
-      s.tDropped = t;
-      s.pocketCand = null;
-      events.push({ type: 'drop', t: s.tDrop });
-      return;
+      s.pending = { t, k, byRadius, rimAgain: 0 };
     }
+    if (s.pending) {
+      // Confirm before committing: a real drop never comes back. If the ball shows up on the
+      // rim again where physics expects it, this was a glitch (shake, glare) and we carry on.
+      const pd = s.pending;
+      if (seen) {
+        const base = s.rimRho[this.visBin(ball.angle)];
+        if (s.rimCnt[this.visBin(ball.angle)] >= 3 && ball.rho > base * 0.97) pd.rimAgain++;
+      }
+      if (pd.rimAgain >= 3) {
+        s.pending = null; s.lowRho = 0; s.lostVis = 0;
+      } else if (t - pd.t > 0.6) {
+        const k = Math.min(pd.k, s.t.length - 1);
+        s.t.length = s.u.length = s.th.length = s.rho.length = s.px.length = s.py.length = k + 1;
+        s.tDrop = s.t[k];
+        s.dropBy = pd.byRadius ? 'radius' : 'lost';
+        s.pending = null;
+        s.fit = null;
+        this.refit(s.tDrop);
+        if (!s.locked) this.lock(s.tDrop, true, events);
+        this.state = 'dropped';
+        s.tDropped = t;
+        events.push({ type: 'drop', t: s.tDrop });
+        return;
+      }
+      return; // hold the physics still while a drop is being confirmed
+    }
+    if (s.lowRho === 0 && t - s.trackFitT > 0.8 && s.t.length >= 30) { s.trackFitT = t; this.refitTrack(); }
     // refresh physics + prediction
     if (t - s.lastFitT >= this.opts.fitEvery && s.t.length >= 10 && tracked > 0.5) {
       this.refit(t);
       s.lastFitT = t;
-      if (s.fit && this.rotorFit) {
+      if (s.fit && this.rotorFit && this.fitOk(t)) {
         s.pred = predict({
           fit: s.fit, rotor: this.rotorFit, dir: s.dir, thetaRef: s.thetaRef,
           priors: s.priors, wheel: this.wheel, numDir: this.numDir,
@@ -280,9 +480,24 @@ export class SpinEngine {
     events.push({ type: 'lock', locked: s.locked });
   }
 
-  droppedStep(t, pocket, events) {
+  droppedStep(t, pocket, events, ball) {
     const s = this.spin;
     if (s.result !== undefined) return;
+    // Safety net: if the ball is plainly still circling the rim, the drop was a false alarm
+    // (a blind stretch, a jolt). Go back to tracking instead of reading a result that is
+    // not there yet.
+    if (t - s.tDropped < 6) {
+      const mt = this.findMovingTrack(t, ball && ball.cands ? ball.cands : [], 0.5);
+      const ratio = mt ? Math.abs(mt.w) / Math.max(0.2, s.wEst) : 0;
+      if (mt && Math.sign(mt.w) === s.dir && ratio > 0.4 && ratio < 1.6 && mt.head.rho > 0.9 * median(s.rho.slice(-40))) {
+        this.state = 'tracking';
+        s.tDrop = undefined; s.pocketVotes = null; s.askedForResult = false;
+        if (s.locked && s.locked.late) s.locked = null;
+        this.restartFrom(mt);
+        events.push({ type: 'resume' });
+        return;
+      }
+    }
     if (t - s.tDropped < 0.4 || !pocket) return;
     if (t - s.tDropped > 12) {
       if (!s.askedForResult) { s.askedForResult = true; events.push({ type: 'need-result' }); }
@@ -291,7 +506,8 @@ export class SpinEngine {
     // The ball has settled when one pocket wins almost every vote over the last 1.2 s.
     // A bouncing ball visits neighbours, so a strict share avoids reading the wrong one.
     const votes = s.pocketVotes || (s.pocketVotes = []);
-    if (pocket.strength > 6) votes.push({ t, k: this.wheel.pocketAtRotorAngle(pocket.psi, this.numDir) });
+    // from a flat, low view pockets are partly hidden: only take a very clear sighting
+    if (pocket.strength > (this.flatView ? 8 : 4.5)) votes.push({ t, k: this.wheel.pocketAtRotorAngle(pocket.psi, this.numDir) });
     while (votes.length && t - votes[0].t > 1.2) votes.shift();
     if (votes.length >= 26) {
       const cnt = new Map();

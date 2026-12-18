@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { travel, speed, toCritical, fitBall, fitRotor } from '../src/physics.js';
 import { fitEllipse, fitCircle, toTrack, fromTrack } from '../src/geometry.js';
-import { spectra, correlate, circularPeak } from '../src/fft.js';
+import { findWheel } from '../src/wheelfind.js';
+import { WheelSim } from '../src/synth/sim.js';
+import { WheelRenderer } from '../src/synth/render.js';
 import { learnGaussian, learnCircular } from '../src/learning.js';
 import { Wheel } from '../src/wheel.js';
 
@@ -38,13 +40,25 @@ test('ellipse fit recovers a rotated ellipse', () => {
   assert.ok(Math.abs(c.r - 0.9) < 1e-9 && Math.abs(c.x - 0.2) < 1e-9);
 });
 
-test('circular correlation finds a shift', () => {
-  const N = 512;
-  const ref = new Float64Array(N).map((_, i) => Math.sin(i * 0.3) + (i === 40 ? 5 : 0));
-  const cur = new Float64Array(N).map((_, i) => ref[(i - 77 + N) % N]);
-  const c = correlate(spectra([ref]), [cur]);
-  const pk = circularPeak(c);
-  assert.ok(Math.abs(pk.k - 77) < 0.5, `peak ${pk.k}`);
+test('the wheel is found automatically, with the right type and zero', () => {
+  for (const type of ['european', 'american']) {
+    const wheel = new Wheel(type);
+    const sim = new WheelSim({ seed: 5, wheelN: wheel.N });
+    const R = new WheelRenderer({ W: 640, H: 360, order: wheel.order, cam: { dist: 1.5, elev: 0.95, azim: -1.2 } });
+    const img = R.render(0.7, (x) => sim.rotorAngle(x), (x) => sim.ball(x));
+    const g = findWheel(img, 640, 360);
+    assert.ok(g, 'wheel found');
+    assert.equal(g.type, type);
+    assert.equal(g.numDir, 1, 'numbers run clockwise');
+    assert.ok(g.agree > 0.9, `colour order agrees ${g.agree}`);
+    // pocket 0 is where the simulator put it
+    const phi = sim.rotorAngle(0.7);
+    const p = R.project([0.2275 * Math.cos(phi), 0.2275 * Math.sin(phi), -0.06]);
+    const q = g.map.toPlane(p.x, p.y);
+    let e = Math.atan2(q.y, q.x) - g.zeroAngle;
+    e = Math.atan2(Math.sin(e), Math.cos(e));
+    assert.ok(Math.abs(e) < 0.03, `zero angle off by ${e}`);
+  }
 });
 
 test('ball fit recovers physics from noisy angles', () => {

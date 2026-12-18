@@ -64,9 +64,11 @@ export class WheelRenderer {
     const G = GEOM;
     for (let ai = 0; ai < TA; ai++) {
       const psi = (ai / TA) * TAU;
-      const k = Math.round(psi / pw) % this.N;
-      const local = psi - k * pw; // -pw/2 .. pw/2 within the pocket
+      const slot = Math.round(psi / pw) % this.N;
+      const local = psi - Math.round(psi / pw) * pw; // -pw/2 .. pw/2 within the pocket
       const lf = local / pw + 0.5; // 0..1 across the pocket
+      // real wheels number their pockets clockwise seen from above (decreasing angle here)
+      const k = (this.N - slot) % this.N;
       const num = this.order[k];
       const col = colorOf(num);
       const base = col === 'red' ? [175, 22, 28] : col === 'black' ? [22, 22, 26] : [12, 125, 55];

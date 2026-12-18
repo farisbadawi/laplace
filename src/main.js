@@ -1,24 +1,25 @@
-// Laplace app controller: sources (camera, video file, simulator), calibration, the frame
-// loop, the live overlays, the digital twin and the panels.
+// Laplace app controller: sources (camera, video file, simulator), the frame loop, the
+// live overlays, the twin and the panels. There is no calibration: the wheel is found and
+// followed automatically (see wheelfind.js).
 
-import { Wheel, colorOf, TAU } from './wheel.js';
+import { colorOf, TAU } from './wheel.js';
 import { WheelProfile, PRESETS } from './learning.js';
 import { Pipeline } from './pipeline.js';
-import { STEPS, emptyClicks } from './calibration.js';
-import { fitEllipse, planeMapFrom, fitCircle, polarToImage, frontAngle } from './geometry.js';
+import { fitEllipse, frontAngle } from './geometry.js';
 import { ballAt, rotorAt } from './physics.js';
-import { WheelSim, GEOM, TRUE_WHEEL } from './synth/sim.js';
+import { WheelSim, TRUE_WHEEL } from './synth/sim.js';
 import { WheelRenderer } from './synth/render.js';
+import { HandShake } from './synth/shake.js';
 import { TwinView } from './ui/twin.js';
 import { drawConfidence } from './ui/charts.js';
 
 const $ = (id) => document.getElementById(id);
 
 // ---------------------------------------------------------------- settings
-const SKEY = 'laplace.settings.v1';
+const SKEY = 'laplace.settings.v2';
 const settings = Object.assign({
-  wheelType: 'european', preset: 'casino', lockMode: 'auto', lockLead: 3, lockAfter: 3,
-  voice: true, ghosts: true, simCam: 'mid', simTruth: 'real',
+  preset: 'casino', lockMode: 'auto', lockLead: 3, lockAfter: 3, voice: true, ghosts: true,
+  simType: 'european', simCam: 'mid', simTruth: 'real', simShake: true,
 }, safeJSON(localStorage.getItem(SKEY)));
 function safeJSON(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 const saveSettings = () => localStorage.setItem(SKEY, JSON.stringify(settings));
@@ -31,10 +32,9 @@ const SIM_CAMS = {
 const IDEAL = { ...TRUE_WHEEL, wcSd: 0.002, paramSd: 0.01, tauFsd: 0.02, kickSd: 0.02, bounceSd: 0.4, tiltAmp: 0 };
 
 // ---------------------------------------------------------------- state
-let wheel = new Wheel(settings.wheelType);
 const profiles = {
-  real: new WheelProfile(localStorage, 'laplace.profile.real.v1'),
-  sim: new WheelProfile(localStorage, 'laplace.profile.sim.v1'),
+  real: new WheelProfile(localStorage, 'laplace.profile.real.v2'),
+  sim: new WheelProfile(localStorage, 'laplace.profile.sim.v2'),
 };
 profiles.real.setPreset(settings.preset);
 profiles.sim.setPreset('casino');
@@ -50,16 +50,17 @@ const twin = new TwinView($('twinCanvas'));
 
 const app = {
   source: null, stream: null, deviceId: null,
-  sim: null, simR: null, simCanvas: null, simCtx: null, simImg: null, simT: 0, simWall: 0, nextLaunch: null,
+  sim: null, simR: null, simShake: null, simRaw: null, simCanvas: null, simCtx: null, simImg: null,
+  simT: 0, simClock: 0, simWall: 0, nextLaunch: null,
   W: 0, H: 0, frame: null, lastT: 0, lastWall: performance.now(),
-  out: null, calib: null, trail: [], lockWall: 0,
-  fps: 0, fpsCount: 0, fpsT: performance.now(),
-  view: { s: 1, ox: 0, oy: 0 },
-  lastPanelWall: 0, wakeLock: null, log: [],
+  out: null, lastFound: null, trail: [], lockWall: 0, lockedAtWall: 0, searchSince: 0,
+  fps: 0, fpsCount: 0, fpsT: performance.now(), frames: 0, foundFrames: 0,
+  view: { s: 1, ox: 0, oy: 0 }, lastPanelWall: 0, wakeLock: null, log: [],
+  assist: null, twinFront: null,
 };
 
 function makePipe() {
-  return new Pipeline({ wheel, profile, opts: { lockMode: settings.lockMode, lockLead: settings.lockLead, lockAfter: settings.lockAfter } });
+  return new Pipeline({ profile, opts: { lockMode: settings.lockMode, lockLead: settings.lockLead, lockAfter: settings.lockAfter } });
 }
 
 // ---------------------------------------------------------------- sources
@@ -69,42 +70,37 @@ function stopSource() {
   video.pause();
   video.removeAttribute('src');
   video.srcObject = null;
-  app.source = null;
-  app.sim = null;
-  $('recDot').classList.remove('on');
+  app.source = null; app.sim = null;
   if (app.wakeLock) { app.wakeLock.release().catch(() => {}); app.wakeLock = null; }
-}
-
-function setPressed(kind) {
-  document.querySelectorAll('.seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.source === kind)));
 }
 
 function resetForSource(kind) {
   profile = kind === 'sim' ? profiles.sim : profiles.real;
   pipe = makePipe();
-  app.out = null; app.trail = []; app.calib = null; app.lastT = 0;
-  $('calibPanel').hidden = true;
-  setPressed(kind);
-  $('startPrompt').hidden = true;
-  $('calibrateBtn').disabled = false;
+  Object.assign(app, { out: null, lastFound: null, trail: [], lastT: 0, assist: null, frames: 0, foundFrames: 0, searchSince: performance.now(), twinFront: null });
+  document.querySelectorAll('.sources button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.source === kind)));
+  $('intro').hidden = true;
+  $('assist').hidden = true;
+  $('relockBtn').hidden = false;
   $('cameraSelect').hidden = kind !== 'camera';
-  updateAll(true);
+  hideResultForm();
+  updateAll();
 }
 
 async function startCamera(deviceId = null) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    status('The camera needs a secure page. Open this app over https, or on localhost.');
+    lockLine('off', 'The camera needs a secure page: open this over https');
     return;
   }
   stopSource();
   const base = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } };
-  const video_ = deviceId ? { ...base, deviceId: { exact: deviceId } } : { ...base, facingMode: { ideal: 'environment' } };
+  const want = deviceId ? { ...base, deviceId: { exact: deviceId } } : { ...base, facingMode: { ideal: 'environment' } };
   let stream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: video_ });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: want });
   } catch (e) {
-    status(e && e.name === 'NotAllowedError' ? 'Camera permission was refused. Allow it in the browser and try again.' : 'Could not open a camera on this device.');
-    $('startPrompt').hidden = false;
+    $('intro').hidden = false;
+    lockLine('off', e && e.name === 'NotAllowedError' ? 'Camera permission was refused. Allow it in the browser and try again' : 'Could not open a camera on this device');
     return;
   }
   app.stream = stream;
@@ -112,12 +108,11 @@ async function startCamera(deviceId = null) {
   await video.play().catch(() => {});
   resetForSource('camera');
   app.source = 'camera';
-  app.deviceId = stream.getVideoTracks()[0]?.getSettings().deviceId || null;
-  $('sourceLabel').textContent = stream.getVideoTracks()[0]?.label || 'camera';
-  $('recDot').classList.add('on');
+  const track = stream.getVideoTracks()[0];
+  app.deviceId = track ? track.getSettings().deviceId : null;
+  $('sourceLabel').textContent = (track && track.label) || 'Camera';
   listCameras();
   requestWakeLock();
-  status('Tap Calibrate, then mark the wheel on the frozen picture');
   loopVideo('camera');
 }
 
@@ -142,11 +137,7 @@ function startFile(file) {
   resetForSource('file');
   app.source = 'file';
   $('sourceLabel').textContent = file.name;
-  $('recDot').classList.add('on');
-  video.play().then(() => {
-    status('Pause on a clear frame, then tap Calibrate');
-    loopVideo('file');
-  }).catch(() => status('This browser could not play that video file.'));
+  video.play().then(() => loopVideo('file')).catch(() => lockLine('off', 'This browser could not play that video file'));
 }
 
 function loopVideo(kind) {
@@ -169,13 +160,13 @@ function loopVideo(kind) {
 
 function onVideoFrame(meta) {
   const vw = video.videoWidth, vh = video.videoHeight;
-  if (!vw || !vh) return;
+  if (!vw || !vh || app.assist) return;
   setProcSize(vw, vh);
   let t;
   if (app.source === 'file') t = meta && meta.mediaTime ? meta.mediaTime : video.currentTime;
   else t = meta && meta.mediaTime > 0 ? meta.mediaTime : performance.now() / 1000;
   if (t <= app.lastT) {
-    if (app.source === 'file' && app.lastT - t > 0.5) { pipe.engine && pipe.engine.cancel(); app.lastT = 0; }
+    if (app.source === 'file' && app.lastT - t > 0.5) { if (pipe.engine) pipe.engine.cancel(); app.lastT = 0; }
     else t = app.lastT + 1 / 240;
   }
   pctx.drawImage(video, 0, 0, app.W, app.H);
@@ -188,10 +179,9 @@ function setProcSize(vw, vh) {
   if (W !== app.W || H !== app.H) {
     app.W = W; app.H = H;
     proc.width = W; proc.height = H;
-    if (pipe.ready) {
-      pipe = makePipe();
-      status('The video size changed. Calibrate again.');
-    }
+    $('liveView').style.setProperty('--video-shape', `${W} / ${H}`); // phones: fit the box to the video
+    sizeCache.clear();
+    pipe.relock(); // phone turned, or a different video: look again
   }
 }
 
@@ -199,43 +189,31 @@ function setProcSize(vw, vh) {
 function startSim() {
   stopSource();
   resetForSource('sim');
-  const truth = settings.simTruth === 'ideal' ? IDEAL : TRUE_WHEEL;
-  app.sim = new WheelSim({ seed: (Date.now() % 100000) + 1, wheelN: wheel.N, truth });
-  app.simR = new WheelRenderer({ W: 640, H: 360, order: wheel.order, cam: SIM_CAMS[settings.simCam] });
+  const order = settings.simType === 'american'
+    ? [0, 28, 9, 26, 30, 11, 7, 20, 32, 17, 5, 22, 34, 15, 3, 24, 36, 13, 1, '00', 27, 10, 25, 29, 12, 8, 19, 31, 18, 6, 21, 33, 16, 4, 23, 35, 14, 2]
+    : [0, 32, 15, 19, 4, 21, 2, 25, 17, 34, 6, 27, 13, 36, 11, 30, 8, 23, 10, 5, 24, 16, 33, 1, 20, 14, 31, 9, 22, 18, 29, 7, 28, 12, 35, 3, 26];
+  app.sim = new WheelSim({ seed: (Date.now() % 100000) + 1, wheelN: order.length, truth: settings.simTruth === 'ideal' ? IDEAL : TRUE_WHEEL });
+  app.simR = new WheelRenderer({ W: 640, H: 360, order, cam: SIM_CAMS[settings.simCam] });
+  app.simShake = settings.simShake ? new HandShake({ W: 640, H: 360, amount: 1, seed: (Date.now() % 1000) + 3 }) : null;
   app.simCanvas = document.createElement('canvas');
   app.simCanvas.width = 640; app.simCanvas.height = 360;
   app.simCtx = app.simCanvas.getContext('2d');
   app.simImg = app.simCtx.createImageData(640, 360);
+  app.simRaw = new Uint8ClampedArray(640 * 360 * 4);
   app.source = 'sim';
-  app.simT = 0.6; app.simClock = 0.6; app.simWall = performance.now(); app.nextLaunch = 2.2;
+  app.simT = 0.6; app.simClock = 0.6; app.simWall = performance.now(); app.nextLaunch = null;
   setProcSize(640, 360);
-  $('sourceLabel').textContent = `simulated wheel, ${settings.simCam} camera`;
-  $('recDot').classList.add('on');
-  renderSim(app.simT);
-  autoCalibrateSim();
+  $('sourceLabel').textContent = `Simulated ${settings.simType === 'american' ? 'American' : 'European'} wheel, ${settings.simShake ? 'hand-held' : 'fixed'} camera`;
   requestAnimationFrame(simLoop);
 }
 
 function renderSim(t) {
-  app.simR.render(t, (x) => app.sim.rotorAngle(x), (x) => app.sim.ball(x), app.simImg.data);
+  const R = app.simR, sim = app.sim;
+  if (app.simShake) {
+    R.render(t, (x) => sim.rotorAngle(x), (x) => sim.ball(x), app.simRaw);
+    app.simShake.warp(app.simRaw, app.simImg.data, t);
+  } else R.render(t, (x) => sim.rotorAngle(x), (x) => sim.ball(x), app.simImg.data);
   app.simCtx.putImageData(app.simImg, 0, 0);
-}
-
-// The simulator knows its own wheel, so it can tap the calibration points itself
-// (with a little hand wobble). Use Calibrate to do it by hand instead.
-function autoCalibrateSim() {
-  const R = app.simR, sim = app.sim, t = app.simT;
-  const wob = () => (Math.random() - 0.5) * 2.5;
-  const proj = (r, th, z) => R.project([r * Math.cos(th), r * Math.sin(th), z]);
-  const click = (p) => ({ x: (p.x + wob()) / R.W, y: (p.y + wob()) / R.H });
-  const phi = sim.rotorAngle(t), rP = (GEOM.rPocketIn + GEOM.rNumIn) / 2;
-  const clicks = {
-    trackPts: [0, 1, 2, 3, 4, 5, 6, 7].map((i) => click(proj(GEOM.rRim, (i / 8) * TAU + 0.3, 0))),
-    rotorPts: [0, 1, 2, 3, 4, 5].map((i) => click(proj(GEOM.rRotor, (i / 6) * TAU + 0.1, GEOM.zRotor))),
-    zeroPt: click(proj(rP, phi, GEOM.zRotor)),
-    nextPt: click(proj(rP, phi + TAU / wheel.N, GEOM.zRotor)),
-  };
-  finishCalibration(clicks, app.simImg);
 }
 
 function simLoop() {
@@ -248,9 +226,11 @@ function simLoop() {
   while (app.simT + 1 / 30 <= app.simClock && steps < 6) {
     app.simT += 1 / 30; steps++;
     const tr = app.sim.traj;
-    if (!app.calib && pipe.ready) {
-      if (app.nextLaunch !== null && app.simT >= app.nextLaunch) { app.sim.launch(app.simT); app.nextLaunch = null; }
-      else if (app.nextLaunch === null && tr && app.simT > tr.tSettle + 4) app.nextLaunch = app.simT + 1.5;
+    // the simulated dealer: first spin shortly after the wheel is found, then one after another
+    if (pipe.ready) {
+      if (app.nextLaunch === null && !tr) app.nextLaunch = app.simT + 1.5;
+      if (app.nextLaunch !== null && app.simT >= app.nextLaunch) { app.sim.launch(app.simT); app.nextLaunch = Infinity; }
+      else if (tr && app.nextLaunch === Infinity && app.simT > tr.tSettle + 4) app.nextLaunch = app.simT + 1.5;
     }
     renderSim(app.simT);
     processFrame(app.simImg, app.simT, false);
@@ -263,15 +243,23 @@ function simLoop() {
 function processFrame(img, t, draw = true) {
   app.frame = img;
   app.lastT = t; app.lastWall = performance.now();
-  app.fpsCount++;
+  app.fpsCount++; app.frames++;
   if (app.lastWall - app.fpsT > 1000) { app.fps = (app.fpsCount * 1000) / (app.lastWall - app.fpsT); app.fpsCount = 0; app.fpsT = app.lastWall; }
-  if (!app.calib && pipe.ready) {
-    const out = pipe.process(img.data, t);
-    app.out = out;
-    if (out.ball.found && out.state === 'tracking') app.trail.push({ t, a: out.ball.angle, r: out.ball.rho });
-    while (app.trail.length && t - app.trail[0].t > 0.45) app.trail.shift();
-    for (const ev of out.events) handleEvent(ev, t);
+  const wasLocked = pipe.locked;
+  const out = pipe.process(img.data, img.width, img.height, t);
+  app.out = out;
+  if (out.found) {
+    app.foundFrames++;
+    app.lastFound = out;
+    if (!wasLocked || !app.lockedAtWall) app.lockedAtWall = app.lastWall;
+    app.searchSince = 0;
+    if (out.ball.found && out.state === 'tracking') app.trail.push({ t, x: out.ball.x, y: out.ball.y });
+    for (const ev of out.events) handleEvent(ev);
+  } else if (!pipe.locked) {
+    app.lockedAtWall = 0;
+    if (!app.searchSince) app.searchSince = app.lastWall;
   }
+  while (app.trail.length && t - app.trail[0].t > 0.45) app.trail.shift();
   if (draw) drawLive();
   if (app.lastWall - app.lastPanelWall > 150) { updateAll(); app.lastPanelWall = app.lastWall; }
 }
@@ -284,13 +272,13 @@ function handleEvent(ev) {
     app.lockWall = performance.now();
     if (settings.voice) speak(ev.locked.top);
   }
-  if (ev.type === 'drop') showResultForm('Where did it land?');
-  if (ev.type === 'result') showResultForm('Wrong number? Type the right one');
-  if (ev.type === 'need-result') showResultForm('Could not read the pocket. Where did it land?');
-  updateAll(true);
+  if (ev.type === 'drop') showResultForm('Landed on', '');
+  if (ev.type === 'result') showResultForm('Landed on', ev.source === 'auto' ? 'Read by the camera. Type over it if wrong.' : 'Saved.');
+  if (ev.type === 'need-result') showResultForm('Landed on', 'Could not read the pocket. Type the number.');
+  updateAll();
 }
 
-// ---------------------------------------------------------------- live view drawing
+// ---------------------------------------------------------------- live view
 const sizeCache = new Map();
 function sizeCanvas(cv) {
   const r = sizeCache.get(cv) || cv.getBoundingClientRect();
@@ -305,303 +293,185 @@ function drawLive() {
   const { w, h, dpr } = sizeCanvas(view);
   const g = vctx;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.fillStyle = '#08121f';
+  g.fillStyle = '#000';
   g.fillRect(0, 0, w, h);
-  if (!app.W) return;
+  if (!app.W || !app.source) return;
   const s = Math.min(w / app.W, h / app.H);
   const ox = (w - app.W * s) / 2, oy = (h - app.H * s) / 2;
   app.view = { s, ox, oy };
-  const src = app.calib ? app.calib.canvas : app.source === 'sim' ? app.simCanvas : video;
+  const src = app.assist ? app.assist.canvas : app.source === 'sim' ? app.simCanvas : video;
   if (src) g.drawImage(src, ox, oy, app.W * s, app.H * s);
   g.save();
   g.translate(ox, oy);
   g.scale(s, s);
-  if (app.calib) drawCalibration(g, s);
-  else if (pipe.ready) drawOverlays(g, s);
+  if (app.assist) drawAssist(g, s);
+  else if (app.out && app.out.found) drawOverlays(g, s, app.out);
   g.restore();
 }
 
-function polyline(g, pts, close = true) {
+function path(g, pts, close = true) {
   g.beginPath();
   pts.forEach((p, i) => (i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
   if (close) g.closePath();
 }
 
-function geo() {
-  const a = pipe.analyzer;
-  const fn = a.rotorCorr ? a.rotorCorr.fn : () => 0;
-  return { map: a.c.map, d: a.d, R: a.R, fn, phiRef: a.phiRef };
-}
-
-// image point of a rotor spot at corrected stator angle th
-function rotorPt(G, th, rho) { return polarToImage(G.map, G.d, G.R, th - G.fn(th), rho); }
-
-function drawOverlays(g, s) {
-  const G = geo();
-  const lw = 1 / s;
-  const ring = [], rot = [];
-  for (let i = 0; i < 96; i++) {
-    const th = (i / 96) * TAU;
-    ring.push(polarToImage(G.map, { x: 0, y: 0 }, 1, th));
-    rot.push(polarToImage(G.map, G.d, G.R, th));
+function drawOverlays(g, s, out) {
+  const G = out.G, e = pipe.engine, wheel = pipe.wheel;
+  const lw = 1 / s, pw = TAU / G.N, nd = e.numDir;
+  const at = (th, rho) => G.map.toImage(rho * Math.cos(th), rho * Math.sin(th));
+  const ring = (rho) => { const pts = []; for (let i = 0; i < 96; i++) pts.push(at((i / 96) * TAU, rho)); return pts; };
+  const fresh = Math.max(0, 1 - (performance.now() - app.lockedAtWall) / 1800); // just locked: show what it found
+  g.lineWidth = 1.4 * lw;
+  g.strokeStyle = `rgba(243,238,221,${0.55 + 0.4 * fresh})`;
+  path(g, ring(1)); g.stroke();
+  g.strokeStyle = `rgba(243,238,221,${0.25 + 0.5 * fresh})`;
+  path(g, ring(G.rin)); g.stroke();
+  const phi = out.rotor.phiImg; // pocket 0 in picture coordinates
+  const cellPath = (idx) => {
+    const c = phi + nd * idx * pw;
+    const pts = [];
+    for (let i = 0; i <= 4; i++) pts.push(at(c - pw / 2 + (pw * i) / 4, 1));
+    for (let i = 4; i >= 0; i--) pts.push(at(c - pw / 2 + (pw * i) / 4, G.rin));
+    path(g, pts);
+  };
+  const label = (idx, text, color, rho = 1.13) => {
+    const p = at(phi + nd * idx * pw, rho);
+    g.font = `400 ${17 * lw}px 'Instrument Serif', Georgia, serif`;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.lineWidth = 3 * lw; g.strokeStyle = 'rgba(0,0,0,0.75)'; g.strokeText(text, p.x, p.y);
+    g.fillStyle = color; g.fillText(text, p.x, p.y);
+  };
+  if (fresh > 0) {
+    // confirmation: every pocket boundary and number, drawn where it thinks they are
+    g.strokeStyle = `rgba(243,238,221,${0.8 * fresh})`; g.lineWidth = 1 * lw;
+    for (let i = 0; i < G.N; i++) {
+      const a = at(phi + nd * (i - 0.5) * pw, 1), b = at(phi + nd * (i - 0.5) * pw, G.rin);
+      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+    }
+    g.globalAlpha = fresh;
+    for (let i = 0; i < G.N; i += 1) label(i, String(wheel.numberAt(i)), i === 0 ? '#58D68D' : '#F3EEDD', 1.14);
+    g.globalAlpha = 1;
   }
-  g.lineWidth = 1.5 * lw;
-  g.strokeStyle = 'rgba(98,210,238,0.55)'; polyline(g, ring); g.stroke();
-  g.strokeStyle = 'rgba(98,210,238,0.3)'; polyline(g, rot); g.stroke();
-  const out = app.out, e = pipe.engine;
-  if (!out) return;
   const spin = e.spin || e.last;
-  // predicted drop zone on the real track
   const pred = e.spin && e.spin.pred;
+  const tr = e.track || { x: 0, y: 0, r: out.ball.found ? out.ball.rho : 1.4 };
+  // stator coordinates -> picture
+  const st = (x, y) => { const c = Math.cos(out.alpha), sn = Math.sin(out.alpha); return G.map.toImage(c * x - sn * y, sn * x + c * y); };
   if (pred && e.state === 'tracking') {
-    const dz = pred.dropZone; const mx = Math.max(...dz);
-    g.lineWidth = 4 * lw; g.lineCap = 'round';
+    const dz = pred.dropZone, mx = Math.max(...dz);
+    g.lineCap = 'round'; g.lineWidth = 4 * lw;
     for (let i = 0; i < dz.length; i++) {
       const v = dz[i] / mx;
       if (v < 0.2) continue;
       const a0 = (i / dz.length) * TAU, a1 = ((i + 1) / dz.length) * TAU;
-      const p = polarToImage(G.map, { x: 0, y: 0 }, 1, a0, 0.99), q = polarToImage(G.map, { x: 0, y: 0 }, 1, a1, 0.99);
-      g.strokeStyle = `rgba(229,181,76,${0.2 + 0.7 * v})`;
+      const p = st(tr.x + tr.r * Math.cos(a0), tr.y + tr.r * Math.sin(a0)), q = st(tr.x + tr.r * Math.cos(a1), tr.y + tr.r * Math.sin(a1));
+      g.strokeStyle = `rgba(210,169,78,${0.25 + 0.7 * v})`;
       g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke();
     }
     g.lineCap = 'butt';
   }
-  // the called pocket, drawn on the real rotor so you can watch it come round
+  // the called pocket, framed on the real rotor so you can watch it come round
   const L = spin && spin.locked;
   const topIdx = L ? L.topIdx : pred ? pred.top : null;
-  const pw = TAU / wheel.N, nd = e.numDir;
-  const marker = (idx, color, label) => {
-    const th = out.rotor.phi + nd * idx * pw;
-    const p = rotorPt(G, th, 0.79);
-    g.strokeStyle = color; g.lineWidth = 2.5 * lw;
-    g.beginPath(); g.arc(p.x, p.y, 9 * lw, 0, TAU); g.stroke();
-    const q = rotorPt(G, th, 1.12);
-    g.fillStyle = color;
-    g.font = `600 ${14 * lw}px 'Barlow Condensed', sans-serif`;
-    g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.fillText(label, q.x, q.y);
-  };
-  if (topIdx !== null && topIdx !== undefined && e.state !== 'idle') marker(topIdx, '#E5B54C', String(wheel.numberAt(topIdx)));
-  if (spin && spin.resultIdx !== undefined && (e.state === 'idle' || e.state === 'dropped')) marker(spin.resultIdx, '#ffffff', String(spin.result));
-  // ball and its trail
+  if (topIdx !== null && topIdx !== undefined && e.state !== 'idle') {
+    cellPath(topIdx); g.strokeStyle = '#D2A94E'; g.lineWidth = 2.6 * lw; g.stroke();
+    if (!fresh) label(topIdx, String(wheel.numberAt(topIdx)), '#D2A94E');
+  }
+  if (spin && spin.resultIdx !== undefined && e.state !== 'tracking') {
+    cellPath(spin.resultIdx); g.strokeStyle = '#ffffff'; g.lineWidth = 2.6 * lw; g.stroke();
+  }
   if (app.trail.length > 1) {
-    g.lineWidth = 2 * lw;
+    g.lineWidth = 2.2 * lw; g.lineCap = 'round';
     for (let i = 1; i < app.trail.length; i++) {
-      const a = app.trail[i - 1], b = app.trail[i];
-      const p = polarToImage(G.map, { x: 0, y: 0 }, 1, a.a, a.r), q = polarToImage(G.map, { x: 0, y: 0 }, 1, b.a, b.r);
+      const p = st(app.trail[i - 1].x, app.trail[i - 1].y), q = st(app.trail[i].x, app.trail[i].y);
       g.strokeStyle = `rgba(255,255,255,${(0.7 * i) / app.trail.length})`;
       g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke();
     }
+    g.lineCap = 'butt';
   }
-  if (out.ball.found) {
-    const p = polarToImage(G.map, { x: 0, y: 0 }, 1, out.ball.angle, out.ball.rho);
-    g.strokeStyle = '#ffffff'; g.lineWidth = 2 * lw;
+  if (out.ball.found && e.state === 'tracking') {
+    const p = st(out.ball.x, out.ball.y);
+    g.strokeStyle = '#ffffff'; g.lineWidth = 1.8 * lw;
     g.beginPath(); g.arc(p.x, p.y, 8 * lw, 0, TAU); g.stroke();
   }
 }
 
-// ---------------------------------------------------------------- calibration
-function startCalibration() {
-  if (!app.frame) { status('Start a source first'); return; }
+// ---------------------------------------------------------------- manual assist (fallback)
+function startAssist() {
+  if (!app.frame) return;
   const fr = app.frame;
-  const frozen = new ImageData(new Uint8ClampedArray(fr.data), fr.width, fr.height);
   const cv = document.createElement('canvas');
   cv.width = fr.width; cv.height = fr.height;
-  cv.getContext('2d').putImageData(frozen, 0, 0);
-  app.calib = { step: 0, clicks: emptyClicks(), frozen, canvas: cv, verify: false, error: '' };
+  cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(fr.data), fr.width, fr.height), 0, 0);
+  app.assist = { canvas: cv, pts: [] };
   if (app.source === 'file') video.pause();
-  $('calibPanel').hidden = false;
-  $('liveViewport').classList.add('tapping');
-  renderCalibUI();
+  $('assist').hidden = false;
+  $('liveView').classList.add('tapping');
+  renderAssist();
   drawLive();
 }
-
-function stepHint(i) {
-  const st = STEPS[i];
-  return st.hint.replace('NEXT', String(wheel.neighborOfZero));
+function renderAssist() {
+  const n = app.assist.pts.length;
+  $('assistText').textContent = n < 5 ? `Tap ${5 - n} more spot${5 - n === 1 ? '' : 's'} around the ring of numbers, spread all the way round.` : 'Good. Add more for a better fit, or find it now.';
+  $('assistDone').disabled = n < 5;
 }
-
-function renderCalibUI() {
-  const c = app.calib;
-  const ol = $('calibSteps');
-  ol.innerHTML = '';
-  STEPS.forEach((_, i) => {
-    const li = document.createElement('li');
-    li.className = c.verify || i < c.step ? 'done' : i === c.step ? 'now' : '';
-    ol.appendChild(li);
-  });
-  $('calibError').textContent = c.error || '';
-  if (c.verify) {
-    $('calibTitle').textContent = 'Check the overlay';
-    $('calibHint').textContent = 'The drawn numbers should sit on the real pockets and the rings on the real edges. If they do, you are ready to spin.';
-    $('calibUndo').textContent = 'Redo';
-    $('calibNext').textContent = 'Looks right';
-    $('calibNext').disabled = false;
-    return;
+function endAssist(apply) {
+  const a = app.assist;
+  app.assist = null;
+  $('assist').hidden = true;
+  $('liveView').classList.remove('tapping');
+  if (apply && a.pts.length >= 5) {
+    const E = fitEllipse(a.pts);
+    if (E) pipe.lock.seed(E);
   }
-  const st = STEPS[c.step];
-  const v = c.clicks[st.key];
-  const n = Array.isArray(v) ? v.length : v ? 1 : 0;
-  $('calibTitle').textContent = st.title + (st.max > 1 ? `  (${n} tapped)` : '');
-  $('calibHint').textContent = stepHint(c.step);
-  $('calibUndo').textContent = 'Undo';
-  $('calibNext').textContent = c.step === STEPS.length - 1 ? 'Finish' : 'Next';
-  $('calibNext').disabled = n < st.min;
-}
-
-function onTap(ev) {
-  const c = app.calib;
-  if (!c || c.verify) return;
-  if (ev.target.closest('.calib')) return;
-  const r = view.getBoundingClientRect();
-  const x = (ev.clientX - r.left - app.view.ox) / app.view.s;
-  const y = (ev.clientY - r.top - app.view.oy) / app.view.s;
-  if (x < 0 || y < 0 || x > app.W || y > app.H) return;
-  const p = { x: x / app.W, y: y / app.H };
-  const st = STEPS[c.step];
-  if (st.max > 1) { if (c.clicks[st.key].length < st.max) c.clicks[st.key].push(p); }
-  else {
-    c.clicks[st.key] = p;
-    if (c.step < STEPS.length - 1) c.step++;
-  }
-  c.error = '';
-  renderCalibUI();
-  drawLive();
-}
-
-function calibUndo() {
-  const c = app.calib;
-  if (c.verify) { c.verify = false; c.step = 0; c.clicks = emptyClicks(); renderCalibUI(); drawLive(); return; }
-  const st = STEPS[c.step];
-  const v = c.clicks[st.key];
-  if (Array.isArray(v) && v.length) v.pop();
-  else if (!Array.isArray(v) && v) c.clicks[st.key] = null;
-  else if (c.step > 0) {
-    c.step--;
-    const prev = STEPS[c.step];
-    if (!Array.isArray(c.clicks[prev.key])) c.clicks[prev.key] = null;
-  }
-  renderCalibUI(); drawLive();
-}
-
-function calibNext() {
-  const c = app.calib;
-  if (c.verify) { endCalibration(); return; }
-  if (c.step < STEPS.length - 1) { c.step++; renderCalibUI(); drawLive(); return; }
-  finishCalibration(c.clicks, c.frozen);
-}
-
-function finishCalibration(clicks, img) {
-  const res = pipe.calibrate(clicks, img.width, img.height, img.data);
-  if (res.error) {
-    if (app.calib) { app.calib.error = res.error; renderCalibUI(); }
-    else status(res.error);
-    return;
-  }
-  twin.setGeometry({ k: res.rotor.r, front: frontAngle(res.map), numDir: res.numDir || 1, N: wheel.N, order: wheel.order });
-  if (app.calib) { app.calib.verify = true; renderCalibUI(); drawLive(); }
-  else status(app.source === 'sim' ? 'Simulator calibrated itself. Spins start on their own.' : 'Ready. Spin the wheel.');
-  updateAll(true);
-}
-
-function endCalibration() {
-  app.calib = null;
-  $('calibPanel').hidden = true;
-  $('liveViewport').classList.remove('tapping');
-  if (app.source === 'file') video.play().catch(() => {});
-  status('Ready. Spin the wheel.');
-  updateAll(true);
-}
-
-function cancelCalibration() {
-  app.calib = null;
-  $('calibPanel').hidden = true;
-  $('liveViewport').classList.remove('tapping');
   if (app.source === 'file') video.play().catch(() => {});
   drawLive();
 }
-
-function drawCalibration(g, s) {
-  const c = app.calib;
-  const lw = 1 / s;
-  const W = app.W, H = app.H;
-  const pts = (arr) => arr.map((p) => ({ x: p.x * W, y: p.y * H }));
-  const dot = (p, color, label) => {
-    g.fillStyle = color; g.strokeStyle = '#08121f'; g.lineWidth = 2 * lw;
+function drawAssist(g, s) {
+  const lw = 1 / s, pts = app.assist.pts;
+  for (const p of pts) {
+    g.fillStyle = '#F3EEDD'; g.strokeStyle = '#000'; g.lineWidth = 2 * lw;
     g.beginPath(); g.arc(p.x, p.y, 5 * lw, 0, TAU); g.fill(); g.stroke();
-    if (label) {
-      g.fillStyle = '#fff'; g.font = `600 ${13 * lw}px Barlow, sans-serif`; g.textAlign = 'left';
-      g.fillText(label, p.x + 8 * lw, p.y - 7 * lw);
-    }
-  };
-  if (c.verify && pipe.ready) {
-    // show the fitted model over the frozen frame: rings and every pocket number
-    const G = geo();
-    const ring = [], rot = [];
-    for (let i = 0; i < 120; i++) {
-      const th = (i / 120) * TAU;
-      ring.push(polarToImage(G.map, { x: 0, y: 0 }, 1, th));
-      rot.push(polarToImage(G.map, G.d, G.R, th));
-    }
-    g.lineWidth = 2 * lw;
-    g.strokeStyle = 'rgba(98,210,238,0.85)'; polyline(g, ring); g.stroke();
-    g.strokeStyle = 'rgba(98,210,238,0.6)'; polyline(g, rot); g.stroke();
-    const pw = TAU / wheel.N, nd = pipe.engine.numDir;
-    g.font = `600 ${12 * lw}px 'Barlow Condensed', sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
-    for (let i = 0; i < wheel.N; i++) {
-      const th = G.phiRef + nd * i * pw;
-      const a = rotorPt(G, th - pw / 2, 0.66), b = rotorPt(G, th - pw / 2, 0.98);
-      g.strokeStyle = 'rgba(229,181,76,0.8)'; g.lineWidth = 1.2 * lw;
-      g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
-      const q = rotorPt(G, th, 1.13);
-      g.fillStyle = i === 0 ? '#5BE39A' : '#ffffff';
-      g.fillText(String(wheel.numberAt(i)), q.x, q.y);
-    }
-    return;
   }
-  const tp = pts(c.clicks.trackPts);
-  tp.forEach((p) => dot(p, '#62D2EE'));
-  const E = tp.length >= 5 ? fitEllipse(tp) : null;
+  const E = pts.length >= 5 ? fitEllipse(pts) : null;
   if (E) {
-    const map = planeMapFrom(E);
-    const ring = [];
-    for (let i = 0; i < 96; i++) ring.push(map.toImage(Math.cos((i / 96) * TAU), Math.sin((i / 96) * TAU)));
-    g.strokeStyle = 'rgba(98,210,238,0.85)'; g.lineWidth = 1.6 * lw; polyline(g, ring); g.stroke();
-    const rp = pts(c.clicks.rotorPts);
-    rp.forEach((p) => dot(p, '#E5B54C'));
-    if (rp.length >= 3) {
-      const circ = fitCircle(rp.map((p) => map.toPlane(p.x, p.y)));
-      if (circ) {
-        const rr = [];
-        for (let i = 0; i < 96; i++) rr.push(map.toImage(circ.x + circ.r * Math.cos((i / 96) * TAU), circ.y + circ.r * Math.sin((i / 96) * TAU)));
-        g.strokeStyle = 'rgba(229,181,76,0.85)'; polyline(g, rr); g.stroke();
-      }
-    }
+    g.strokeStyle = '#D2A94E'; g.lineWidth = 1.6 * lw;
+    g.beginPath(); g.ellipse(E.cx, E.cy, E.a, E.b, E.rot, 0, TAU); g.stroke();
   }
-  if (c.clicks.zeroPt) dot(pts([c.clicks.zeroPt])[0], '#5BE39A', '0');
-  if (c.clicks.nextPt) dot(pts([c.clicks.nextPt])[0], '#ffffff', String(wheel.neighborOfZero));
 }
+$('liveView').addEventListener('pointerdown', (ev) => {
+  if (!app.assist || ev.target.closest('.assist')) return;
+  const r = view.getBoundingClientRect();
+  const x = (ev.clientX - r.left - app.view.ox) / app.view.s, y = (ev.clientY - r.top - app.view.oy) / app.view.s;
+  if (x < 0 || y < 0 || x > app.W || y > app.H) return;
+  app.assist.pts.push({ x, y });
+  renderAssist(); drawLive();
+});
 
 // ---------------------------------------------------------------- twin loop
 function twinLoop() {
   const now = performance.now();
-  const e = pipe.engine;
-  const scene = { showGhosts: settings.ghosts, dir: 1 };
-  if (e && pipe.ready) {
+  const e = pipe.engine, f = app.lastFound;
+  const scene = { showGhosts: settings.ghosts, dir: 1, live: !!(app.out && app.out.found) };
+  if (e && f) {
+    const wheel = pipe.wheel;
     const tNow = app.lastT + Math.min(0.25, (now - app.lastWall) / 1000);
-    scene.phi = e.rotorFit ? rotorAt(e.rotorFit, tNow) : app.out ? app.out.rotor.phi : 0;
+    // which side of the wheel faces the camera (in stator coordinates), smoothed
+    const front = frontAngle(f.G.map) - f.alpha;
+    if (app.twinFront === null || Math.abs(Math.atan2(Math.sin(front - app.twinFront), Math.cos(front - app.twinFront))) > 0.12) app.twinFront = front;
+    // the twin is a diagram: the rotor is drawn large whatever the real wheel's proportions
+    twin.setGeometry({ k: 0.8, front: app.twinFront, numDir: e.numDir, N: wheel.N, order: wheel.order });
+    scene.phi = e.rotorFit ? rotorAt(e.rotorFit, tNow) : f.rotor.phi;
     const spin = e.spin || e.last;
-    const k = pipe.calib.rotor.r;
     if (e.state === 'tracking' && e.spin) {
       const sp = e.spin;
       scene.dir = sp.dir;
-      if (sp.fit) {
-        const st = ballAt(sp.fit, Math.min(tNow, sp.t[sp.t.length - 1] + 0.6));
-        scene.ball = { a: sp.thetaRef + sp.dir * st.u, r: 0.975 };
-      } else if (app.out && app.out.ball.found) scene.ball = { a: app.out.ball.angle, r: app.out.ball.rho };
-      scene.trail = app.trail.map((p) => ({ a: p.a, r: Math.min(0.99, p.r) }));
-      const p = sp.locked || sp.pred;
+      const last = sp.t[sp.t.length - 1];
+      scene.ball = { a: sp.thetaRef + sp.dir * e.predictU(Math.min(tNow, last + 0.5)), r: 1 };
+      const c = e.track || { x: 0, y: 0 };
+      scene.trail = app.trail.map((p) => ({ a: Math.atan2(p.y - c.y, p.x - c.x), r: 1 }));
       if (sp.pred) { scene.dropZone = sp.pred.dropZone; scene.ghosts = sp.pred.ghosts; }
+      const p = sp.locked || sp.pred;
       if (p) {
         scene.probs = p.probs;
         scene.top = sp.locked ? sp.locked.topIdx : sp.pred.top;
@@ -612,27 +482,30 @@ function twinLoop() {
       scene.dir = spin.dir;
       if (spin.resultIdx !== undefined) {
         scene.resultIdx = spin.resultIdx;
-        scene.ball = { a: scene.phi + e.numDir * spin.resultIdx * (TAU / wheel.N), r: 0.79 * k, onRotor: true };
+        scene.ball = { a: scene.phi + e.numDir * spin.resultIdx * (TAU / wheel.N), r: 0.71 * twin.geo.k, onRotor: true };
       }
     }
-    scene.pulse = Math.max(0, 1 - (now - app.lockWall) / 1200);
   }
   twin.render(scene);
   requestAnimationFrame(twinLoop);
 }
 
 // ---------------------------------------------------------------- panels
-function status(msg) { $('liveStatus').textContent = msg; }
+function lockLine(state, text) {
+  $('lockDot').className = `lockdot ${state}`;
+  $('lockText').textContent = text;
+}
 
 const fmt = (v, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '-');
 const pct = (v, d = 0) => (Number.isFinite(v) ? `${(v * 100).toFixed(d)}%` : '-');
+const typeName = (w) => (w.type === 'american' ? 'American' : 'European');
 
-function chipRow(idxs, centre) {
-  const box = $('cardNeighbours');
+function sectionChips(idxs, centre) {
+  const box = $('section');
   box.innerHTML = '';
   if (!idxs) return;
   for (const i of idxs) {
-    const n = wheel.numberAt(i);
+    const n = pipe.wheel.numberAt(i);
     const sp = document.createElement('span');
     sp.className = colorOf(n) + (i === centre ? ' centre' : '');
     sp.textContent = String(n);
@@ -640,172 +513,157 @@ function chipRow(idxs, centre) {
   }
 }
 
-function setCard({ mode, head, tileNum, numberText, probText, chips, centre, foot }) {
-  const card = $('predCard');
-  card.dataset.mode = mode;
-  $('cardHead').textContent = head;
-  const tile = $('cardTile');
-  if (tileNum === null || tileNum === undefined) { tile.textContent = '?'; tile.dataset.color = 'none'; }
-  else { tile.textContent = String(tileNum); tile.dataset.color = colorOf(tileNum); }
-  $('cardNumber').textContent = numberText;
-  $('cardProb').textContent = probText;
-  chipRow(chips, centre);
-  $('cardFoot').textContent = foot || '';
+function setCall({ mode, state, num, main, sub, chips, centre }) {
+  $('call').dataset.mode = mode;
+  $('callState').textContent = state;
+  const has = num !== null && num !== undefined;
+  $('callNum').textContent = has ? String(num) : '';
+  $('callBox').dataset.color = has ? colorOf(num) : 'none';
+  $('callMain').textContent = main;
+  $('callSub').textContent = sub || '';
+  sectionChips(chips, centre);
 }
 
-function updateCard(tNow) {
+function updateCall(tNow) {
   const e = pipe.engine;
-  if (!pipe.ready || !e) {
-    setCard({ mode: 'idle', head: 'Waiting for calibration', tileNum: null, numberText: 'No call yet', probText: 'Tap Calibrate and mark the wheel' });
-    return;
-  }
+  if (!app.source) { setCall({ mode: 'idle', state: 'Waiting for a wheel', num: null, main: 'No call yet', sub: 'Start the camera or the simulator' }); return; }
+  if (!e) { setCall({ mode: 'idle', state: 'Looking for the wheel', num: null, main: 'No call yet', sub: 'Keep the whole ring of numbers in view' }); return; }
+  const wheel = pipe.wheel;
   const pr = profile.priors();
-  const learnedLine = pr.nSpins ? `Learned from ${pr.nSpins} spin${pr.nSpins > 1 ? 's' : ''} on this wheel` : 'No practice spins yet, so physics only';
-  if (e.state === 'idle' && !e.last) {
-    setCard({ mode: 'idle', head: 'Waiting for a spin', tileNum: null, numberText: 'Spin the wheel', probText: learnedLine });
-    return;
-  }
-  const sp = e.spin || e.last;
-  const L = sp.locked;
-  const pred = sp.pred;
+  const learnedLine = pr.nSpins ? `Learned from ${pr.nSpins} spin${pr.nSpins > 1 ? 's' : ''} on this wheel` : 'First spin on this wheel: physics only, so expect a rough call';
   const nm = (i) => wheel.numberAt(i);
   const callText = (i) => `${nm(i)} ${colorOf(nm(i))}`;
+  const sp = e.spin || e.last;
+  if (e.state === 'idle' && !e.last) { setCall({ mode: 'idle', state: 'Ready', num: null, main: 'Spin the wheel', sub: learnedLine }); return; }
+  const L = sp.locked, pred = sp.pred;
   if (e.state === 'tracking') {
-    if (!pred) {
-      setCard({ mode: 'live', head: 'Measuring ball and rotor speed', tileNum: null, numberText: 'Tracking the ball', probText: learnedLine });
-      return;
-    }
-    const src = L || pred;
-    const topIdx = L ? L.topIdx : pred.top;
-    const toDrop = pred.tDrop.p50 - tNow;
-    const head = L ? `Locked. Drop in about ${Math.max(0, toDrop).toFixed(1)} s` : 'Live prediction';
-    const foot = L ? '' : lockFoot(toDrop);
-    setCard({
-      mode: L ? 'locked' : 'live', head, tileNum: nm(topIdx), numberText: callText(topIdx),
-      probText: `${pct(src.topP ?? pred.topP)} on this pocket, ${pct(src.windowP)} on this section`,
-      chips: L ? L.windowIdx : pred.window, centre: topIdx, foot,
+    if (!pred) { setCall({ mode: 'live', state: 'Measuring the ball and the rotor', num: null, main: 'Tracking', sub: learnedLine }); return; }
+    const src = L || pred, topIdx = L ? L.topIdx : pred.top;
+    const toDrop = Math.max(0, pred.tDrop.p50 - tNow);
+    setCall({
+      mode: L ? 'locked' : 'live',
+      state: L ? `Locked. Drop in about ${toDrop.toFixed(1)} s` : `Live. ${lockNote(toDrop)}`,
+      num: nm(topIdx), main: callText(topIdx),
+      sub: `${pct(src.topP)} on this pocket, ${pct(src.windowP)} on this section`,
+      chips: L ? L.windowIdx : pred.window, centre: topIdx,
     });
     return;
   }
   if (e.state === 'dropped' && sp.result === undefined) {
-    if (!L) { setCard({ mode: 'live', head: 'Ball dropped', tileNum: null, numberText: 'No call made', probText: 'Too little data before the drop' }); return; }
-    const lead = sp.tDrop - L.t;
-    setCard({
-      mode: 'locked', head: L.late ? 'Called at the drop' : `Locked ${lead.toFixed(1)} s before the drop`,
-      tileNum: nm(L.topIdx), numberText: callText(L.topIdx),
-      probText: `${pct(L.topP)} on this pocket, ${pct(L.windowP)} on this section`,
-      chips: L.windowIdx, centre: L.topIdx, foot: 'Ball dropped. Reading where it lands.',
+    if (!L) { setCall({ mode: 'live', state: 'Ball dropped', num: null, main: 'No call this spin', sub: 'The ball dropped before there was enough to go on' }); return; }
+    setCall({
+      mode: 'locked', state: L.late ? 'Called at the drop' : `Locked ${(sp.tDrop - L.t).toFixed(1)} s before the drop`,
+      num: nm(L.topIdx), main: callText(L.topIdx),
+      sub: 'Ball dropped. Reading where it lands.', chips: L.windowIdx, centre: L.topIdx,
     });
     return;
   }
-  // result known
   if (sp.result !== undefined) {
-    if (!L) {
-      setCard({ mode: 'miss', head: `Landed on ${sp.result}`, tileNum: sp.result, numberText: `${sp.result} ${colorOf(isNaN(+sp.result) ? sp.result : +sp.result)}`, probText: 'No call was made this spin' });
+    const resNum = isNaN(+sp.result) ? sp.result : +sp.result;
+    if (!L) { setCall({ mode: 'miss', state: 'Result', num: resNum, main: `Landed on ${sp.result}`, sub: 'No call was made this spin' }); return; }
+    const dist = Math.abs(wheel.pocketDistance(L.topIdx, sp.resultIdx));
+    const where = dist === 0 ? 'the exact pocket' : `off by ${dist} pocket${dist === 1 ? '' : 's'}`;
+    if (L.late) {
+      // made as the ball dropped: shown, but it does not count as a prediction
+      setCall({
+        mode: 'miss', state: `Landed on ${sp.result}`, num: nm(L.topIdx), main: `Late call ${callText(L.topIdx)}`,
+        sub: `Made as the ball dropped, so it is not scored (${where}). ${learnedLine}.`, chips: L.windowIdx, centre: L.topIdx,
+      });
       return;
     }
-    const dist = wheel.pocketDistance(L.topIdx, sp.resultIdx);
-    const hit = dist === 0, near = Math.abs(dist) <= 2;
-    const lead = sp.tDrop ? sp.tDrop - L.t : 0;
-    setCard({
-      mode: hit || near ? 'hit' : 'miss',
-      head: hit ? `Exact hit on ${sp.result}` : `Landed on ${sp.result}`,
-      tileNum: nm(L.topIdx), numberText: `Called ${callText(L.topIdx)}`,
-      probText: hit ? `Called ${lead.toFixed(1)} s before the drop` : `Off by ${Math.abs(dist)} pocket${Math.abs(dist) === 1 ? '' : 's'}${near ? ', inside the called section' : ''}`,
+    setCall({
+      mode: dist <= 2 ? 'hit' : 'miss',
+      state: dist === 0 ? 'Exact hit' : dist <= 2 ? `Landed on ${sp.result}, inside the called section` : `Landed on ${sp.result}`,
+      num: nm(L.topIdx), main: `Called ${callText(L.topIdx)}`,
+      sub: dist === 0 ? `Called ${(sp.tDrop ? sp.tDrop - L.t : 0).toFixed(1)} s before the drop` : `Off by ${dist} pocket${dist === 1 ? '' : 's'}. ${learnedLine}.`,
       chips: L.windowIdx, centre: L.topIdx,
-      foot: `${sp.resultSource === 'auto' ? 'Result read by the camera.' : 'Result typed in.'} ${learnedLine}.`,
     });
   }
 }
 
-function lockFoot(toDrop) {
-  const m = settings.lockMode;
-  const drop = toDrop > 0 ? `Drop in about ${toDrop.toFixed(1)} s. ` : '';
-  if (m === 'auto') return `${drop}Locks ${settings.lockLead} s before the drop.`;
-  if (m === 'early') return `${drop}Locks ${settings.lockAfter} s after the launch.`;
-  return `${drop}Press Space to lock.`;
+function lockNote(toDrop) {
+  const d = `Drop in about ${toDrop.toFixed(1)} s`;
+  if (settings.lockMode === 'auto') return `${d}, locks ${settings.lockLead} s before`;
+  if (settings.lockMode === 'early') return `${d}, locks ${settings.lockAfter} s after launch`;
+  return `${d}. Press Space to lock`;
 }
 
-function kv(el, rows) {
-  el.innerHTML = rows.map(([k, v, cls]) => `<dt>${k}</dt><dd${cls ? ` class="${cls}"` : ''}>${v}</dd>`).join('');
+function rows(el, list) {
+  el.innerHTML = list.map(([k, v, cls]) => `<dt>${k}</dt><dd${cls ? ` class="${cls}"` : ''}>${v}</dd>`).join('');
 }
 
 function updateAll() {
   const now = performance.now();
   const tNow = app.lastT + Math.min(0.25, (now - app.lastWall) / 1000);
-  updateCard(tNow);
-  const e = pipe.ready ? pipe.engine : null;
+  const e = pipe.engine, out = app.out, f = app.lastFound;
+  updateCall(tNow);
+  // lock line, tips and fallback
+  const searching = app.source && !pipe.locked;
+  const searchedFor = searching && app.searchSince ? (now - app.searchSince) / 1000 : 0;
+  if (!app.source) lockLine('off', 'No camera yet');
+  else if (app.assist) lockLine('search', 'Tap the ring of numbers');
+  else if (searching) lockLine('search', e ? 'Lost the wheel, looking again' : 'Looking for the wheel');
+  else lockLine('on', `Wheel locked: ${typeName(pipe.wheel)}, ${pipe.wheel.N} pockets`);
+  let tip = '';
+  if (searching && searchedFor > 4) tip = 'Keep the whole ring of numbers in view, with the wheel filling most of the picture. More light helps.';
+  else if (f && pipe.locked && f.G.E.b / f.G.E.a < 0.62) tip = 'Hold the camera higher so it looks down on the wheel. From this low the ball is hidden behind the rim for part of each lap.';
+  $('tip').hidden = !tip; $('tip').textContent = tip;
+  $('assistBtn').hidden = !(searching && searchedFor > 6) || !!app.assist;
+  $('relockBtn').hidden = !app.source || !!app.assist;
+
+  let ballW = NaN;
+  if (e && e.state === 'tracking' && e.spin) ballW = e.currentW(tNow);
+  $('mBall').textContent = Number.isFinite(ballW) ? `${fmt(ballW / TAU)} rev/s` : '-';
+  $('mRotor').textContent = e && pipe.locked ? `${fmt(Math.abs(e.rotorSpeed()) / TAU)} rev/s` : '-';
   const sp = e && (e.spin || e.last);
-  // readouts and status pills
-  let ballW = 0;
-  if (e && e.state === 'tracking' && e.spin && e.spin.fit) ballW = ballAt(e.spin.fit, tNow).w;
-  $('roBall').textContent = `${fmt(ballW / TAU)} rev/s`;
-  $('roRotor').textContent = `${fmt(e ? Math.abs(e.rotorSpeed()) / TAU : 0)} rev/s`;
-  const ts = $('twinStatus');
-  if (!e) ts.textContent = 'Not calibrated';
-  else if (e.state === 'idle') ts.textContent = e.last ? 'Result recorded. Waiting for the next spin' : 'Waiting for a spin';
-  else if (e.state === 'tracking') ts.textContent = e.spin.locked ? 'Prediction locked' : 'Measuring ball and rotor speed';
-  else ts.textContent = 'Ball dropped';
-  if (e && !app.calib) {
-    if (e.state === 'tracking') status('Ball still spinning');
-    else if (e.state === 'dropped') status('Ball dropped, watching the pockets');
-    else if (app.out && app.out.rotor.conf < 0.25) status('Lost the wheel. If the camera moved, calibrate again');
-    else status('Waiting for a spin');
-  }
-  // confidence chart
+  $('mDrop').textContent = e && e.state === 'tracking' && e.spin.pred ? `${fmt(Math.max(0, e.spin.pred.tDrop.p50 - tNow), 1)} s` : e && e.state === 'dropped' ? 'dropped' : '-';
+  $('mWheel').textContent = e ? `${typeName(pipe.wheel)} ${pipe.wheel.N}` : '-';
+
   drawConfidence($('confChart'), {
-    timeline: sp ? sp.timeline : [], N: wheel.N,
+    timeline: sp ? sp.timeline : [], N: pipe.wheel.N,
     lockT: sp && sp.locked ? sp.locked.t - sp.tStart : null,
     tDrop: sp && sp.tDrop ? sp.tDrop - sp.tStart : null,
     trueCurve: sp && sp.record ? sp.record.trueCurve : null,
   });
-  // measurements
-  const rows = [];
+
+  const tr = [];
+  tr.push(['Wheel lock', pipe.locked && f ? `${pct(f.G.periodicity)} even pockets` : app.source ? 'searching' : '-']);
+  tr.push(['Frames with a lock', app.frames ? pct(app.foundFrames / app.frames) : '-']);
   if (e && e.spin) {
-    const s = e.spin;
-    const decel = s.fit ? (s.fit.alpha + s.fit.beta * ballW * ballW) / TAU : NaN;
-    rows.push(['Ball speed', `${fmt(ballW / TAU)} rev/s`]);
-    rows.push(['Slowdown', `${fmt(decel, 3)} rev/s per s`]);
-    rows.push(['Laps tracked', fmt(s.u[s.u.length - 1] / TAU, 1)]);
-    rows.push(['Drop in', e.state !== 'tracking' ? 'dropped' : s.pred ? `${fmt(Math.max(0, s.pred.tDrop.p50 - tNow), 1)} s` : '-']);
-    const seen = s.visPass.reduce((a, b) => a + b, 0);
-    rows.push(['Ball seen', pct(seen ? s.visHit.reduce((a, b) => a + b, 0) / seen : NaN)]);
-  } else {
-    rows.push(['Ball speed', '-'], ['Drop in', '-']);
-  }
-  rows.push(['Rotor match', pct(app.out ? Math.max(0, app.out.rotor.conf) : NaN)]);
-  const ps = pipe.calib && pipe.calib.persp;
-  rows.push(['Camera tilt fix', ps && ps.score > ps.affineScore ? `on, pockets ${pct(ps.score)} even` : pipe.ready ? 'off' : '-']);
-  rows.push(['Frames per second', fmt(app.fps, 0)]);
-  kv($('measure'), rows);
-  // learned wheel
-  const pr = profile.priors();
-  const pocketsSd = pr.fwd.sd / (TAU / wheel.N);
-  kv($('learned'), [
-    ['Mode', pr.nSpins ? 'Learned' : 'Physics only'],
+    const s = e.spin, seen = s.visPass.reduce((a, b) => a + b, 0);
+    tr.push(['Ball seen', pct(seen ? s.visHit.reduce((a, b) => a + b, 0) / seen : NaN)]);
+    tr.push(['Laps followed', fmt(s.u[s.u.length - 1] / TAU, 1)]);
+  } else tr.push(['Ball seen', '-'], ['Laps followed', '-']);
+  tr.push(['Camera roll', f && pipe.locked ? `${fmt((f.alpha * 180) / Math.PI, 1)}°` : '-']);
+  tr.push(['Rim found', e && e.track ? 'yes, from the ball' : 'not yet']);
+  tr.push(['Frames per second', app.source ? fmt(app.fps, 0) : '-']);
+  rows($('tracking'), tr);
+
+  const pr = profile.priors(), N = pipe.wheel.N;
+  rows($('learned'), [
     ['Spins learned', String(pr.nSpins)],
-    ['Drop speed', `${fmt(Math.exp(pr.lwc.mu) / TAU, 2)} rev/s, ±${fmt(pr.lwc.sd * 100, 0)}%`],
-    ['Landing spread', `±${fmt(pocketsSd, 1)} pockets`],
-    ['Wheel tilt', pr.tilt.amp > 0.01 ? `${fmt(pr.tilt.amp * 100, 1)}% faster on one side` : 'none found'],
-    ['Wheel size guess', PRESETS[pr.preset].label.replace(/ \(.*\)/, '')],
+    ['Drop speed', `${fmt(Math.exp(pr.lwc.mu) / TAU, 2)} rev/s`],
+    ['Landing spread', `±${fmt(pr.fwd.sd / (TAU / N), 1)} pockets`, pr.nSpins >= 3 && pr.fwd.sd / (TAU / N) < 4 ? 'good' : ''],
+    ['Wheel tilt', pr.tilt.amp > 0.01 ? `${fmt(pr.tilt.amp * 100, 1)}% faster one side` : 'none found'],
   ]);
   const st = profile.stats();
-  const N = wheel.N;
-  kv($('score'), [
+  rows($('score'), [
     ['Calls scored', String(st.scored)],
-    ['Exact pocket', st.scored ? `${st.exact} (${pct(st.exact / st.scored)})` : '-', st.scored && st.exact / st.scored > 1 / N ? 'good' : ''],
-    ['Chance would get', pct(1 / N, 1)],
-    ['Within 2 pockets', st.scored ? `${st.near} (${pct(st.near / st.scored)})` : '-', st.scored && st.near / st.scored > 5 / N ? 'good' : ''],
-    ['Chance would get', pct(5 / N, 1)],
-    ['Avg chance on winner', st.avgPTrue !== null ? pct(st.avgPTrue, 1) : '-', st.avgPTrue > 1 / N ? 'good' : ''],
+    ['Exact pocket', st.scored ? `${st.exact} of ${st.scored}` : '-', st.scored && st.exact / st.scored > 1 / N ? 'good' : ''],
+    ['Within 2 pockets', st.scored ? `${st.near} of ${st.scored}` : '-', st.scored && st.near / st.scored > 5 / N ? 'good' : ''],
+    ['Chance on the winner', st.avgPTrue !== null ? pct(st.avgPTrue, 1) : '-', st.avgPTrue > 1 / N ? 'good' : ''],
+    ['Pure chance would give', pct(1 / N, 1)],
   ]);
 }
 
 // ---------------------------------------------------------------- results
-function showResultForm(label) {
+function showResultForm(label, note) {
   $('resultForm').hidden = false;
   $('resultLabel').textContent = label;
-  $('resultInput').placeholder = wheel.type === 'american' ? '0, 00, 1 to 36' : '0 to 36';
+  $('resultNote').textContent = note;
+  $('resultInput').placeholder = pipe.wheel.type === 'american' ? '0, 00, 1 to 36' : '0 to 36';
+  const sp = pipe.engine && (pipe.engine.spin || pipe.engine.last);
+  if (sp && sp.result !== undefined && document.activeElement !== $('resultInput')) $('resultInput').value = sp.result;
 }
 function hideResultForm() { $('resultForm').hidden = true; $('resultInput').value = ''; }
 
@@ -813,12 +671,11 @@ $('resultForm').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const raw = $('resultInput').value.trim();
   const val = raw === '00' ? '00' : String(parseInt(raw, 10));
-  if (!pipe.ready || wheel.index(val) < 0) { $('resultLabel').textContent = `Type a number on this wheel, like 17`; return; }
+  if (!pipe.ready || pipe.wheel.index(val) < 0) { $('resultNote').textContent = 'That number is not on this wheel.'; return; }
   pipe.engine.setResult(val, app.lastT, [], 'manual');
-  $('resultInput').value = '';
   $('resultInput').blur();
-  showResultForm('Saved. Wrong number? Type the right one');
-  updateAll(true);
+  showResultForm('Landed on', 'Saved.');
+  updateAll();
 });
 
 // ---------------------------------------------------------------- extras
@@ -836,41 +693,25 @@ async function requestWakeLock() {
 
 // ---------------------------------------------------------------- settings dialog
 function initSettings() {
-  const sel = $('setPreset');
-  sel.innerHTML = Object.entries(PRESETS).map(([k, p]) => `<option value="${k}">${p.label}</option>`).join('');
-  $('setWheel').value = settings.wheelType;
-  sel.value = settings.preset;
-  $('setLock').value = settings.lockMode;
-  $('setLockLead').value = settings.lockLead;
-  $('setLockAfter').value = settings.lockAfter;
-  $('setVoice').checked = settings.voice;
-  $('setGhosts').checked = settings.ghosts;
-  $('setSimCam').value = settings.simCam;
-  $('setSimTruth').value = settings.simTruth;
-  const lockRows = () => {
-    $('lockLeadRow').hidden = settings.lockMode !== 'auto';
-    $('lockAfterRow').hidden = settings.lockMode !== 'early';
-  };
+  $('setPreset').innerHTML = Object.entries(PRESETS).map(([k, p]) => `<option value="${k}">${p.label}</option>`).join('');
+  const bind = { setPreset: 'preset', setLock: 'lockMode', setLockLead: 'lockLead', setLockAfter: 'lockAfter', setSimType: 'simType', setSimCam: 'simCam', setSimTruth: 'simTruth' };
+  for (const [id, key] of Object.entries(bind)) $(id).value = settings[key];
+  $('setVoice').checked = settings.voice; $('setGhosts').checked = settings.ghosts; $('setSimShake').checked = settings.simShake;
+  const lockRows = () => { $('lockLeadRow').hidden = settings.lockMode !== 'auto'; $('lockAfterRow').hidden = settings.lockMode !== 'early'; };
   lockRows();
-  const onChange = (id, fn) => $(id).addEventListener('change', (e) => { fn(e.target); saveSettings(); updateAll(true); });
-  onChange('setWheel', (t) => {
-    settings.wheelType = t.value;
-    wheel = new Wheel(t.value);
-    if (app.source === 'sim') startSim();
-    else { pipe = makePipe(); status('Wheel type changed. Calibrate again.'); }
-  });
-  onChange('setPreset', (t) => { settings.preset = t.value; profiles.real.setPreset(t.value); });
-  onChange('setLock', (t) => { settings.lockMode = t.value; pipe.setOpts({ lockMode: t.value }); lockRows(); });
-  onChange('setLockLead', (t) => { settings.lockLead = +t.value || 3; pipe.setOpts({ lockLead: settings.lockLead }); });
-  onChange('setLockAfter', (t) => { settings.lockAfter = +t.value || 3; pipe.setOpts({ lockAfter: settings.lockAfter }); });
-  onChange('setVoice', (t) => { settings.voice = t.checked; });
-  onChange('setGhosts', (t) => { settings.ghosts = t.checked; });
-  onChange('setSimCam', (t) => { settings.simCam = t.value; if (app.source === 'sim') startSim(); });
-  onChange('setSimTruth', (t) => { settings.simTruth = t.value; if (app.source === 'sim') startSim(); });
+  const on = (id, fn) => $(id).addEventListener('change', (ev) => { fn(ev.target); saveSettings(); updateAll(); });
+  on('setPreset', (t) => { settings.preset = t.value; profiles.real.setPreset(t.value); });
+  on('setLock', (t) => { settings.lockMode = t.value; pipe.setOpts({ lockMode: t.value }); lockRows(); });
+  on('setLockLead', (t) => { settings.lockLead = +t.value || 3; pipe.setOpts({ lockLead: settings.lockLead }); });
+  on('setLockAfter', (t) => { settings.lockAfter = +t.value || 3; pipe.setOpts({ lockAfter: settings.lockAfter }); });
+  on('setVoice', (t) => { settings.voice = t.checked; });
+  on('setGhosts', (t) => { settings.ghosts = t.checked; });
+  const simOpt = (id, key, prop = 'value') => on(id, (t) => { settings[key] = t[prop]; if (app.source === 'sim') startSim(); });
+  simOpt('setSimType', 'simType'); simOpt('setSimCam', 'simCam'); simOpt('setSimTruth', 'simTruth'); simOpt('setSimShake', 'simShake', 'checked');
 }
 
 // ---------------------------------------------------------------- wiring
-document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
+document.querySelectorAll('.sources button').forEach((b) => b.addEventListener('click', () => {
   const k = b.dataset.source;
   if (k === 'camera') startCamera();
   if (k === 'file') $('fileInput').click();
@@ -880,30 +721,29 @@ $('fileInput').addEventListener('change', (e) => { const f = e.target.files[0]; 
 $('cameraSelect').addEventListener('change', (e) => startCamera(e.target.value));
 $('startCameraBtn').addEventListener('click', () => startCamera());
 $('startSimBtn').addEventListener('click', () => startSim());
-$('calibrateBtn').addEventListener('click', () => startCalibration());
-$('calibUndo').addEventListener('click', calibUndo);
-$('calibNext').addEventListener('click', calibNext);
-$('calibCancel').addEventListener('click', cancelCalibration);
-$('liveViewport').addEventListener('pointerdown', onTap);
 $('settingsBtn').addEventListener('click', () => $('settings').showModal());
+$('relockBtn').addEventListener('click', () => { pipe.relock(); app.searchSince = performance.now(); updateAll(); });
+$('assistBtn').addEventListener('click', startAssist);
+$('assistUndo').addEventListener('click', () => { app.assist.pts.pop(); renderAssist(); drawLive(); });
+$('assistCancel').addEventListener('click', () => endAssist(false));
+$('assistDone').addEventListener('click', () => endAssist(true));
 $('forgetBtn').addEventListener('click', () => {
-  if (confirm('Forget everything learned about this wheel? Do this when you move to a different wheel.')) { profile.reset(); updateAll(true); }
+  if (confirm('Forget everything learned about this wheel? Do this when you move to a different wheel.')) { profile.reset(); updateAll(); }
 });
 
 document.addEventListener('keydown', (e) => {
   if (e.target.closest('input, select, textarea, dialog')) return;
   if (e.code === 'Space' && pipe.ready) { e.preventDefault(); for (const ev of pipe.engine.lockNow(app.lastT)) handleEvent(ev); }
-  else if (e.key === 'c' || e.key === 'C') startCalibration();
-  else if (e.key === 'Escape' && pipe.ready) { if (app.calib) cancelCalibration(); else { pipe.engine.cancel(); updateAll(true); } }
-  else if (/^[0-9]$/.test(e.key) && !$('resultForm').hidden) { $('resultInput').focus(); }
+  else if (e.key === 'Escape' && pipe.ready) { pipe.engine.cancel(); updateAll(); }
+  else if (/^[0-9]$/.test(e.key) && !$('resultForm').hidden) $('resultInput').focus();
 });
 
-new ResizeObserver(() => { sizeCache.clear(); twin.resize(); drawLive(); updateAll(true); }).observe(document.querySelector('.stage'));
+new ResizeObserver(() => { sizeCache.clear(); twin.resize(); drawLive(); updateAll(); }).observe(document.querySelector('.layout'));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && app.source === 'camera') requestWakeLock(); });
 
 // handle for automated tests and for poking around in the console
 window.laplace = { app, get pipe() { return pipe; }, get profile() { return profile; }, twin };
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && app.source === 'camera') requestWakeLock(); });
 
 initSettings();
-updateAll(true);
+updateAll();
 requestAnimationFrame(twinLoop);

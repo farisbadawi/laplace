@@ -1,9 +1,6 @@
-// Geometry: fit the wheel's ellipses from clicked points, and build lookup tables
-// that turn image pixels into (angle, radius) bins on the wheel.
-//
-// Model: under an affine camera, the wheel's ball track (a circle) appears as an ellipse.
-// We map that ellipse back to a unit circle ("track frame"). The rotor sits lower and is
-// smaller, so in the track frame it is a circle of radius k centred at d.
+// Geometry: ellipse and circle fitting, and the perspective map between the wheel's plane
+// and the picture. A circle seen by a camera is an ellipse; together with where the circle's
+// true centre lands, that fixes the whole plane-to-picture map.
 
 import { TAU } from './wheel.js';
 
@@ -211,12 +208,6 @@ export function fromTrack(E, nx, ny) {
   return { x: E.cx + c * u - s * v, y: E.cy + s * u + c * v };
 }
 
-// Point on a circle (centre d, radius r) in the plane at angle th, mapped to the image.
-// `map` is a PlaneMap (perspective) or anything with toImage/toPlane.
-export function polarToImage(map, d, r, th, rho = 1) {
-  return map.toImage(d.x + r * rho * Math.cos(th), d.y + r * rho * Math.sin(th));
-}
-
 // Wheel angle (in the track frame) that faces the camera: the near end of the ellipse's
 // minor axis, i.e. the track-frame point that lands lowest in the image.
 export function frontAngle(map) {
@@ -227,65 +218,6 @@ export function frontAngle(map) {
     if (p.y > bestY) { bestY = p.y; best = th; }
   }
   return best;
-}
-
-// Build a pixel -> (angle bin, radius bin) table for an annulus.
-// map: plane <-> image map, d/R: circle centre and radius in the plane,
-// rho0..rho1: radial extent as a fraction of R, NA/NR: bin counts, W/H: image size.
-export function buildAnnulusLUT(map, d, R, rho0, rho1, NA, NR, W, H, angleMap = null) {
-  // bounding box of the outer circle in the image
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (let i = 0; i < 64; i++) {
-    const p = polarToImage(map, d, R * rho1, (i / 64) * TAU);
-    x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x);
-    y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y);
-  }
-  x0 = Math.max(0, Math.floor(x0) - 2); y0 = Math.max(0, Math.floor(y0) - 2);
-  x1 = Math.min(W - 1, Math.ceil(x1) + 2); y1 = Math.min(H - 1, Math.ceil(y1) + 2);
-  const pix = [], bins = [];
-  const counts = new Float32Array(NA * NR);
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const n = map.toPlane(x + 0.5, y + 0.5);
-      const qx = n.x - d.x, qy = n.y - d.y;
-      const rho = Math.hypot(qx, qy) / R;
-      if (rho < rho0 || rho >= rho1) continue;
-      let th = Math.atan2(qy, qx);
-      if (angleMap) th = angleMap(th);
-      th %= TAU;
-      if (th < 0) th += TAU;
-      const ai = Math.min(NA - 1, Math.floor((th / TAU) * NA));
-      const ri = Math.min(NR - 1, Math.floor(((rho - rho0) / (rho1 - rho0)) * NR));
-      const b = ai * NR + ri;
-      pix.push(y * W + x);
-      bins.push(b);
-      counts[b]++;
-    }
-  }
-  return {
-    NA, NR, rho0, rho1, d, R,
-    pix: Int32Array.from(pix),
-    bins: Int32Array.from(bins),
-    counts,
-  };
-}
-
-// Average RGB of each bin for one frame. out: Float32Array(NA*NR*3)
-export function sampleLUT(lut, rgba, out) {
-  out.fill(0);
-  const { pix, bins } = lut;
-  for (let i = 0; i < pix.length; i++) {
-    const p = pix[i] << 2, b = bins[i] * 3;
-    out[b] += rgba[p];
-    out[b + 1] += rgba[p + 1];
-    out[b + 2] += rgba[p + 2];
-  }
-  const c = lut.counts;
-  for (let b = 0; b < c.length; b++) {
-    const n = c[b];
-    if (n > 0) { out[3 * b] /= n; out[3 * b + 1] /= n; out[3 * b + 2] /= n; }
-  }
-  return out;
 }
 
 // Bilinear RGB sample from an RGBA buffer. out: [r, g, b]
@@ -300,4 +232,16 @@ export function bilinear(rgba, W, H, x, y, out) {
     out[c] = top * (1 - fy) + bot * fy;
   }
   return true;
+}
+
+// Rotate a plane map about the wheel centre so the plane's +x axis points along the image's
+// +x direction. This pins the angular origin to the picture itself, so it does not wander
+// when the fitted ellipse's own orientation is ill-defined (a wheel seen from straight above).
+export function alignMap(map) {
+  const c0 = map.toImage(0, 0), e = 1e-3;
+  const px = map.toImage(e, 0), py = map.toImage(0, e);
+  const jxy = (px.y - c0.y) / e, jyy = (py.y - c0.y) / e;
+  const a0 = Math.atan2(-jxy, jyy);
+  const c = Math.cos(a0), s = Math.sin(a0);
+  return new PlaneMap(mat3.mul(map.H, [[c, -s, 0], [s, c, 0], [0, 0, 1]]));
 }
