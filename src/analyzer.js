@@ -10,7 +10,7 @@
 //  result       bright spot riding with the rotor inside the pocket ring
 
 import { bilinear } from './geometry.js';
-import { ringColour, matchPattern } from './wheelfind.js';
+import { ringColour, matchPattern, greenShift } from './wheelfind.js';
 
 // Where is the green smudge on a blurred ring? col: {green, ok} round the ring.
 // near: expected angle (needed on a wheel with two zeros, which look the same blurred).
@@ -96,6 +96,11 @@ export class Analyzer {
     } else m = matchPattern(col, G.type, G.numDir);
     let conf = Math.max(0, Math.min(1, (m.score - 0.2) / 0.4));
     let phiImg = m.phi;
+    // the green pocket has the last word on which pocket is 0 (see greenShift)
+    if (conf > 0.25) {
+      const gs = greenShift(col, G.type, G.numDir, phiImg);
+      if (gs) { phiImg += G.numDir * gs * pw; this.steady = 0; this.zeroFixes = (this.zeroFixes || 0) + 1; }
+    }
     // Rotor spinning too fast for the camera: the pockets smear into a plain ring and the
     // code cannot be read, but the green zero is still there as a green smudge. Its middle
     // is where the zero was at the middle of the exposure.

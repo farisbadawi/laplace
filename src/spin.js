@@ -102,6 +102,9 @@ export class SpinEngine {
   // should the caller look for the ball in the pockets this frame?
   wantsPocket(t) {
     if (this.state === 'dropped') return true;
+    // after a spin: keep looking at the pockets for a while. The ball can roll on the rotor
+    // for several seconds before it settles, and may settle after the app stopped waiting.
+    if (this.state === 'idle' && this.last && this.last.tDropped && t - this.last.tDropped < 30) return true;
     return this.state === 'tracking' && !!this.spin && t - this.spin.lastSeenT > 0.35 && t - this.spin.tStart > 1.0;
   }
 
@@ -112,7 +115,10 @@ export class SpinEngine {
     this.addRotor(t, rotor);
     const cands = ball && ball.cands ? ball.cands : [];
     const bt = this.bt.update(t, cands, this.rotorFit ? this.rotorFit.w : 0);
-    if (this.state === 'idle') { if (bt) this.startSpin(bt, events); }
+    if (this.state === 'idle') {
+      if (bt) this.startSpin(bt, events);
+      else if (pocket && this.last) this.lateRead(t, pocket, events);
+    }
     else if (this.state === 'tracking') this.trackStep(t, bt, pocket, events);
     else if (this.state === 'dropped') this.droppedStep(t, bt, pocket, events);
     return events;
@@ -515,6 +521,17 @@ export class SpinEngine {
     if (bestN / votes.length < 0.85) return false;
     s.voteK = bestK;
     return true;
+  }
+
+  // After the spin is over: fill in a result that could not be read in time, or put right
+  // one that was read while the ball was still rolling on the rotor. Where the ball stays
+  // is the result. A number typed in by hand is never overwritten.
+  lateRead(t, pocket, events) {
+    const s = this.last;
+    if (!s.tDropped || !s.confirmed || s.resultSource === 'manual') return;
+    if (!this.pocketVote(s, t, pocket)) return;
+    if (s.result === undefined) this.setResult(this.wheel.numberAt(s.voteK), t, events, 'auto');
+    else if (s.voteK !== s.resultIdx && t - s.tDropped < 20) this.setResult(this.wheel.numberAt(s.voteK), t, events, 'auto');
   }
 
   droppedStep(t, bt, pocket, events) {

@@ -322,7 +322,7 @@ function handleEvent(ev) {
   }
   if (ev.type === 'drop' && pipe.engine.spin && pipe.engine.spin.confirmed) showResultForm('Landed on', '');
   if (ev.type === 'result') showResultForm('Landed on', ev.source === 'auto' ? 'Read by the camera. Type over it if wrong.' : 'Saved.');
-  if (ev.type === 'need-result') showResultForm('Landed on', 'Could not read the pocket. Type the number.');
+  if (ev.type === 'need-result') showResultForm('Landed on', 'Still watching for the ball to settle. You can also type the number.');
   updateAll();
 }
 
@@ -600,8 +600,8 @@ function updateCall(tNow) {
   const L = sp.locked, pred = sp.pred;
   if (sp !== e.spin && sp.result === undefined) {
     setCall({
-      mode: 'miss', state: 'Could not read where it landed', num: L ? nm(L.topIdx) : null,
-      main: L ? `Called ${callText(L.topIdx)}` : 'No call', sub: 'Type the number it landed on, to score this spin and learn from it',
+      mode: 'miss', state: 'Waiting for the ball to settle', num: L ? nm(L.topIdx) : null,
+      main: L ? `Called ${callText(L.topIdx)}` : 'No call', sub: 'It will be read when it stops. You can also type the number it landed on.',
       chips: L ? L.windowIdx : null, centre: L ? L.topIdx : null,
     });
     return;
@@ -743,7 +743,8 @@ function showResultForm(label, note) {
   $('resultLabel').textContent = label;
   $('resultNote').textContent = note;
   $('resultInput').placeholder = pipe.wheel.type === 'american' ? '0, 00, 1 to 36' : '0 to 36';
-  const sp = pipe.engine && (pipe.engine.spin || pipe.engine.last);
+  const e = pipe.engine;
+  const sp = e && (e.last && (!e.spin || !e.spin.confirmed) ? e.last : e.spin || e.last);
   if (sp && sp.result !== undefined && document.activeElement !== $('resultInput')) $('resultInput').value = sp.result;
 }
 function hideResultForm() { $('resultForm').hidden = true; $('resultInput').value = ''; }

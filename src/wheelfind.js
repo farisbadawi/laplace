@@ -405,6 +405,37 @@ export function matchPattern(col, type, dir, centre = null, half = 0) {
   return { score: best, phi: ((bs + sub) / NA_C) * TAU, cr: bcr, cg: bcg };
 }
 
+// Pocket 0 is the green one. Red and black alternate all the way round, so a match that
+// has slipped by two pockets (or four) still fits the red/black order almost as well: only
+// the green pocket says which reading is the true one. Given a match (phi = angle of pocket
+// 0), look at how green each pocket nearby actually is; if a neighbour within four pockets
+// is plainly the green one and "pocket 0" is not, return how many pockets to shift by.
+export function greenShift(col, type, dir, phi) {
+  const N = LAYOUTS[type].order.length, pw = TAU / N, n = col.green.length;
+  const zeros = type === 'american' ? [0, N / 2] : [0];
+  const g = new Float64Array(N);
+  const half = Math.max(1, Math.round((0.32 * pw / TAU) * n));
+  for (let i = 0; i < N; i++) {
+    const c = Math.round(((phi + dir * i * pw) / TAU) * n);
+    let sum = 0, cnt = 0;
+    for (let d = -half; d <= half; d++) { const a = (((c + d) % n) + n) % n; if (col.ok[a]) { sum += col.green[a]; cnt++; } }
+    g[i] = cnt ? sum / cnt : NaN;
+  }
+  const vals = Array.from(g).filter((v) => !Number.isNaN(v)).sort((x, y) => x - y);
+  if (vals.length < N * 0.7) return 0;
+  const med = vals[vals.length >> 1];
+  const mad = vals.map((v) => Math.abs(v - med)).sort((x, y) => x - y)[vals.length >> 1] + 1;
+  const at = (k) => { let sum = 0; for (const z of zeros) { const v = g[(((z + k) % N) + N) % N]; if (Number.isNaN(v)) return NaN; sum += v; } return sum / zeros.length; };
+  let bestK = 0, best = -Infinity;
+  for (let k = -4; k <= 4; k++) { const v = at(k); if (!Number.isNaN(v) && v > best) { best = v; bestK = k; } }
+  const here = at(0);
+  if (bestK === 0 || Number.isNaN(here)) return 0;
+  // the neighbour must stand right out from the ring, and clearly beat the current "zero"
+  if (best - med < 6 * 1.4826 * mad + 8) return 0;
+  if (best - here < 0.5 * (best - med)) return 0;
+  return bestK;
+}
+
 // which radii carry the colour code? (on many wheels only the number ring is coloured)
 function colourRadii(g, rgba, W, H) {
   const tmp = [0, 0, 0], cand = [];
@@ -440,6 +471,8 @@ function identify(g, rgba, W, H, type) {
     const v = m.score + (dir === 1 ? 0.02 : 0);
     if (!best || v > best.v) best = { ...m, v, type, dir };
   }
+  const gs = greenShift(col, type, best.dir, best.phi);
+  if (gs) best.phi += best.dir * gs * (TAU / LAYOUTS[type].order.length);
   findDiag.id = { score: +best.score.toFixed(2), cr: +best.cr.toFixed(2), cg: +best.cg.toFixed(2), type: best.type, dir: best.dir, strength: +cr.strength.toFixed(0), per: g.periodicity && +g.periodicity.toFixed(2), N: g.N };
   // The green zero must show, unless the red/black order alone matches so well that there
   // is no doubt (on some wheels the green pocket is dark, or the ball is sitting on it).
