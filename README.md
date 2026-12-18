@@ -21,9 +21,9 @@ Keys: Space locks the call now, Esc cancels a spin.
 
 ## How it works
 
-1. **Find the wheel.** The red number cells of a roulette wheel form a ring. The app finds red blobs and fits ellipses through them.
-2. **Lock it to the pixel.** The pockets are exactly evenly spaced. The app adjusts the ellipse and the camera perspective until the pocket edges round the ring are perfectly periodic (37 or 38 per turn). No lens or focal length information is needed.
-3. **Read it.** The order of red, black and green round a wheel is fixed and known. The app slides the whole known sequence round the ring it sees and takes the best match. Every pocket votes at once, so numerals, blur and glare cannot shift the answer. The match gives the wheel type, which way the numbers run, and where pocket 0 is. If nothing matches well, it refuses to lock.
+1. **Find the wheel.** The red number cells of a roulette wheel form a ring. The app finds red blobs (with a threshold set by the picture itself, so a washed-out image still works) and fits ellipses through them.
+2. **Lock the angles.** The pockets are exactly evenly spaced. The app adjusts the ellipse and the camera perspective until the pocket edges round the ring are perfectly periodic, once assuming 37 pockets and once assuming 38. Which count gives clean, even spacing decides European or American. (The colours cannot decide it: red and black alternate on both.)
+3. **Read it and measure the rotor.** The order of red, black and green round a wheel is fixed and known. The app slides the whole known sequence round the ring and takes the best match, which gives which way the numbers run and where pocket 0 is. Then, in 24 directions round the wheel, it walks outwards and inwards to find where that code starts and stops. Those points are the rotor's real inner and outer edges, and the lock's circles are fitted to them. Without this, a lock can have every pocket line right and still draw the rotor's edge too big or lopsided.
 4. **Follow it.** The lock is refreshed on every frame, so it moves with a hand-held camera. If the rotor spins too fast to make out (or a hand is in the way) but the rest of the picture has not moved, it holds the last good lock instead of losing the wheel.
 5. **Rotor angle** is the same sliding match, done every frame. A rotor blurred by speed is read from the green smudge of the zero.
 6. **Ball.** A bright spot or streak on the stationary part that is thin across the track and not fixed in place. Shiny wheels throw reflections, so every candidate is tracked and the ball is the one that moves steadily round the wheel. The spin carries on while the ball is out of sight (off the edge of the picture, behind the rim), and the app learns which stretches of the rim are blind.
@@ -44,6 +44,7 @@ Two different questions, with two different answers.
 | Wooden wheel filmed from above (3 spins) | All 3 followed and read (2 checked against that video's own result bar). |
 | Research clips of an automatic casino wheel (2 spin endings) | Both results read correctly (14 and 23). |
 | Two cheap plastic wheels (no full spin in the clips) | Found and locked. One rotor spun too fast to read for 14 s: the lock was held throughout. |
+| Cold starts: the app switched on at 57 different moments across six wheels | Locked with the right wheel type every time, always within 0.3 s and usually on the first frame. Lock size agreed to within 2 to 4% between starts on the same wheel. On one start the rotor was already blurring, so its numbers could not be read yet. |
 
 **Does the call come true?** That depends on the wheel, and the app tells you which kind you have.
 

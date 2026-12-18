@@ -425,64 +425,128 @@ function colourRadii(g, rgba, W, H) {
   return { radii: cand.filter((c) => c.sd > 0.6 * top).map((c) => c.rho), strength: top };
 }
 
-function identify(g, rgba, W, H) {
+// Where is pocket 0 and which way do the numbers run, for a wheel of the given type?
+// (The type itself is NOT decided here: red and black alternate on both kinds of wheel, so
+// the colour order fits either nearly as well. The pocket count decides it, see findWheel.)
+function identify(g, rgba, W, H, type) {
   const cr = colourRadii(g, rgba, W, H);
   if (!cr.radii.length || cr.strength < 14) return null; // no red/black contrast: not a wheel, or too washed out
   const col = ringColour(g.map, cr.radii, rgba, W, H);
   let best = null;
-  for (const type of ['european', 'american']) {
-    for (const dir of [1, -1]) {
-      const m = matchPattern(col, type, dir);
-      // real wheels are numbered clockwise; an American wheel's colours also read the same
-      // both ways, so the clockwise reading wins ties. A second zero has to earn its place:
-      // the two-zero reading must be clearly the better one.
-      const v = m.score + (dir === 1 ? 0.02 : 0) + (type === 'european' ? 0.05 : 0);
-      if (!best || v > best.v) best = { ...m, v, type, dir };
-    }
+  for (const dir of [1, -1]) {
+    const m = matchPattern(col, type, dir);
+    // real wheels are numbered clockwise; an American wheel's colours also read the same
+    // both ways, so the clockwise reading wins ties
+    const v = m.score + (dir === 1 ? 0.02 : 0);
+    if (!best || v > best.v) best = { ...m, v, type, dir };
   }
-  findDiag.id = { score: +best.score.toFixed(2), cr: +best.cr.toFixed(2), cg: +best.cg.toFixed(2), type: best.type, dir: best.dir, strength: +cr.strength.toFixed(0), radii: cr.radii.map((r) => +r.toFixed(2)), per: g.periodicity && +g.periodicity.toFixed(2), N: g.N };
+  findDiag.id = { score: +best.score.toFixed(2), cr: +best.cr.toFixed(2), cg: +best.cg.toFixed(2), type: best.type, dir: best.dir, strength: +cr.strength.toFixed(0), per: g.periodicity && +g.periodicity.toFixed(2), N: g.N };
   // The green zero must show, unless the red/black order alone matches so well that there
   // is no doubt (on some wheels the green pocket is dark, or the ball is sitting on it).
-  if (!best || best.score < 0.42 || (best.cg < 0.2 && best.cr < 0.78)) return null;
+  if (best.score < 0.42 || (best.cg < 0.2 && best.cr < 0.78)) return null;
   return { type: best.type, N: LAYOUTS[best.type].order.length, numDir: best.dir, zeroAngle: best.phi, agree: best.score, colourRadii: cr.radii };
 }
 
-// The wheel's size is pinned to something physical: the outer edge of the coloured ring,
-// where the red/black code stops. Find where the colour contrast falls to half and make
-// that radius exactly 1, so the scale cannot wander from frame to frame.
-function pinScale(g, rgba, W, H) {
-  const tmp = [0, 0, 0], prof = [];
-  let plateau = 0;
-  for (let rho = 0.7; rho <= 1.4001; rho += 0.0125) {
-    let s = 0, s2 = 0, n = 0;
-    for (let a = 0; a < NA_C; a += 4) {
-      const p = g.map.toImage(rho * COS_C[a], rho * SIN_C[a]);
-      if (!bilinear(rgba, W, H, p.x, p.y, tmp)) continue;
-      const v = tmp[0] - tmp[1] - Math.abs(tmp[1] - tmp[2]);
-      s += v; s2 += v * v; n++;
+// The rotor's real edges, measured directly.
+// Evenly spaced pocket edges pin down the ANGLES of a lock (the fan of lines through the
+// centre) but say little about its CIRCLES: a lock can have every pocket line right and
+// still draw the rotor's edge too big and sagging to one side. So the edge is measured:
+// in each direction round the wheel, walk outwards along that direction and find where the
+// rotor's red/black code stops (and inwards, where it starts). Those points are on the true
+// outer and inner edges of the coloured part of the rotor. An ellipse through the outer
+// points becomes radius 1, whichever ring the lock first settled on.
+const NSEC = 24;
+function codeEdges(g, zero, rgba, W, H) {
+  const T = template(g.type, g.numDir).red;
+  const R0 = 0.35, R1 = 1.9, STEP = 0.02, nR = Math.round((R1 - R0) / STEP) + 1;
+  const halfW = Math.round(NA_C / 24); // each direction looks at a 30-degree slice
+  const shift = Math.round((zero / TAU) * NA_C);
+  const P = Array.from({ length: NSEC }, () => new Float64Array(nR));
+  for (let ir = 0; ir < nR; ir++) {
+    const col = ringColour(g.map, [R0 + ir * STEP], rgba, W, H);
+    for (let k = 0; k < NSEC; k++) {
+      const c = Math.round(((k + 0.5) / NSEC) * NA_C);
+      let n = 0, sm = 0, st = 0;
+      for (let d = -halfW; d <= halfW; d++) {
+        const a = (((c + d) % NA_C) + NA_C) % NA_C;
+        if (!col.ok[a]) continue;
+        n++; sm += col.red[a]; st += T[(((a - shift) % NA_C) + NA_C) % NA_C];
+      }
+      if (n < 1.4 * halfW) { P[k][ir] = NaN; continue; }
+      sm /= n; st /= n;
+      let cv = 0;
+      for (let d = -halfW; d <= halfW; d++) {
+        const a = (((c + d) % NA_C) + NA_C) % NA_C;
+        if (col.ok[a]) cv += (col.red[a] - sm) * (T[(((a - shift) % NA_C) + NA_C) % NA_C] - st);
+      }
+      P[k][ir] = cv / n;
     }
-    const sd = n >= 100 ? Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)) : 0;
-    prof.push({ rho, sd });
-    if (rho < 1.1 && sd > plateau) plateau = sd;
   }
-  if (plateau < 10) return g;
-  let edge = null;
-  for (let i = prof.length - 2; i >= 0; i--) {
-    if (prof[i].sd >= 0.5 * plateau && prof[i + 1].sd < 0.5 * plateau) {
-      const f = (prof[i].sd - 0.5 * plateau) / Math.max(1e-6, prof[i].sd - prof[i + 1].sd);
-      edge = prof[i].rho + f * 0.0125;
-      break;
-    }
+  const outer = [], inner = [], ratio = [];
+  for (let k = 0; k < NSEC; k++) {
+    const p = P[k], vals = Array.from(p).filter((v) => v > 0).sort((x, y) => x - y);
+    if (vals.length < 5) continue;
+    const plateau = vals[Math.floor(vals.length * 0.8)];
+    if (plateau < 10) continue; // nothing coded in this direction (hidden, or off the picture)
+    // the end of the strongly coded part: a fainter outer band (numerals over the colour,
+    // or a reflection in a chrome ring) must not decide the edge in some directions only
+    const th = 0.7 * plateau;
+    let hi = -1, lo = -1;
+    for (let i = nR - 1; i >= 1; i--) if (p[i] >= th && p[i - 1] >= th) { hi = i; break; }
+    for (let i = 0; i + 1 < nR; i++) if (p[i] >= th && p[i + 1] >= th) { lo = i; break; }
+    if (hi < 0 || lo < 0 || hi - lo < 3 || hi + 1 >= nR || Number.isNaN(p[hi + 1])) continue;
+    const rOut = R0 + STEP * (hi + (p[hi] - th) / Math.max(1e-6, p[hi] - Math.max(0, p[hi + 1])));
+    const rIn = lo > 0 && !Number.isNaN(p[lo - 1]) ? R0 + STEP * (lo - (p[lo] - th) / Math.max(1e-6, p[lo] - Math.max(0, p[lo - 1]))) : R0 + STEP * lo;
+    const ang = ((k + 0.5) / NSEC) * TAU;
+    outer.push(g.map.toImage(rOut * Math.cos(ang), rOut * Math.sin(ang)));
+    inner.push(g.map.toImage(rIn * Math.cos(ang), rIn * Math.sin(ang)));
+    ratio.push(rIn / rOut);
   }
-  if (!edge || edge < 0.8 || edge > 1.3) return g;
-  const pts = [];
-  for (let i = 0; i < 48; i++) pts.push(g.map.toImage(edge * Math.cos((i / 48) * TAU), edge * Math.sin((i / 48) * TAU)));
-  const E = fitEllipse(pts);
-  if (!E) return g;
+  return { outer, inner, ratio };
+}
+
+// ellipse through edge points, ignoring the few that are off (a hand, a glare patch)
+function edgeEllipse(pts) {
+  if (pts.length < 12) return null;
+  const n0 = pts.length;
+  let E = fitEllipse(pts);
+  if (!E) return null;
+  const res = (E0, p) => {
+    const c = Math.cos(E0.rot), sn = Math.sin(E0.rot), dx = p.x - E0.cx, dy = p.y - E0.cy;
+    return Math.hypot((c * dx + sn * dy) / E0.a, (-sn * dx + c * dy) / E0.b) - 1;
+  };
+  for (let it = 0; it < 2; it++) {
+    const keep = pts.filter((q) => Math.abs(res(E, q)) < (it ? 0.05 : 0.09));
+    if (keep.length < 12) return null;
+    const E2 = fitEllipse(keep);
+    if (!E2) return null;
+    E = E2; pts = keep;
+  }
+  let ss = 0;
+  for (const q of pts) ss += res(E, q) ** 2;
+  return Math.sqrt(ss / pts.length) < 0.025 && E.b / E.a > 0.2 && pts.length >= 0.6 * n0 ? { E, n: pts.length } : null;
+}
+
+function pinScale(g, rgba, W, H, findZero = false) {
+  let zero = g.zeroAngle;
+  if (findZero) {
+    // the rotor has turned since the lock was made: find where pocket 0 is now
+    const m0 = matchPattern(ringColour(g.map, g.colourRadii, rgba, W, H), g.type, g.numDir);
+    if (m0.score < 0.4) return g;
+    zero = m0.phi;
+  }
+  const ed = codeEdges(g, zero, rgba, W, H);
+  const fit = edgeEllipse(ed.outer);
+  if (findDiag.trace) findDiag.trace.push(`edges: ${ed.outer.length} directions measured, outer ellipse ${fit ? `a=${fit.E.a.toFixed(0)} b=${fit.E.b.toFixed(0)} c=(${fit.E.cx.toFixed(0)},${fit.E.cy.toFixed(0)}) from ${fit.n}` : 'not fitted'}`);
+  if (!fit) return g;
+  const E = fit.E;
   const c0 = g.map.toImage(0, 0), cs = Math.cos(E.rot), sn = Math.sin(E.rot);
   const o = { u: (cs * (c0.x - E.cx) + sn * (c0.y - E.cy)) / E.a, v: (-sn * (c0.x - E.cx) + cs * (c0.y - E.cy)) / E.b };
-  const rin = Math.min(0.9, g.rin / edge), span = 1 - rin;
-  const out = { ...g, E, o, rin, inside: [rin + span * 0.2, rin + span * 0.5, rin + span * 0.8], outside: [1.07, Math.max(0.2, rin - 0.08)] };
+  if (Math.hypot(o.u, o.v) > 0.6) return g;
+  const rr = ed.ratio.slice().sort((x, y) => x - y);
+  const rin = Math.max(0.3, Math.min(0.92, rr[rr.length >> 1])), span = 1 - rin;
+  const radii = [0.15, 0.3, 0.45, 0.6, 0.75, 0.88].map((f) => rin + span * f);
+  const out = { ...g, E, o, rin, inside: [rin + span * 0.2, rin + span * 0.5, rin + span * 0.8], outside: [1.07, Math.max(0.2, rin - 0.08)], codeRadii: radii, edgeN: fit.n };
   const r = evalAt(out, rgba, W, H, 360);
   if (r.J < 0) return g;
   return Object.assign(out, { J: r.J, periodicity: r.periodicity, contrast: r.contrast, phase: r.phase, map: r.map });
@@ -503,34 +567,46 @@ export function findWheel(rgba, W, H, hint = null) {
     // the same centre one ring further in or out, in case the guess sat on the wrong ring
     for (const f of [0.82, 1.22]) starts.push({ ...rings[0].E, a: rings[0].E.a * f, b: rings[0].E.b * f });
   }
-  // Lock from each start and let the colour code judge: only correct geometry makes the
-  // known red/black/green order line up all the way round.
-  let best = null;
+  // Lock from each start, once as a 37-pocket wheel and once as a 38-pocket wheel, and
+  // score each: how evenly the pocket edges repeat at that count (the strong evidence for
+  // the count) plus how well that wheel's known colour order then lines up all the way round.
+  const cands = [];
   for (const E0 of starts) {
-    findDiag.stage = 'lock';
-    let g = lockFromEllipse(E0, rgba, W, H);
-    if (!g) continue;
-    findDiag.stage = 'read';
-    let id = identify(g, rgba, W, H);
-    if (!id) continue;
-    if (id.N !== g.N) {
-      // the colour code says the other wheel type: lock again with the right pocket count
-      g = lockFromEllipse(E0, rgba, W, H, id.N);
-      if (!g) continue;
-      id = identify(g, rgba, W, H);
-      if (!id || id.N !== g.N) continue;
+    let top = 0;
+    for (const N of [37, 38]) {
+      findDiag.stage = 'lock';
+      const g = lockFromEllipse(E0, rgba, W, H, N);
+      if (!g) { if (findDiag.trace) findDiag.trace.push(`start a=${E0.a.toFixed(0)} c=(${E0.cx.toFixed(0)},${E0.cy.toFixed(0)}) N=${N}: no lock`); continue; }
+      findDiag.stage = 'read';
+      const id = identify(g, rgba, W, H, N === 37 ? 'european' : 'american');
+      if (!id) { if (findDiag.trace) findDiag.trace.push(`start a=${E0.a.toFixed(0)} c=(${E0.cx.toFixed(0)},${E0.cy.toFixed(0)}) N=${N} -> a=${g.E.a.toFixed(0)} b=${g.E.b.toFixed(0)} c=(${g.E.cx.toFixed(0)},${g.E.cy.toFixed(0)}) rin=${g.rin.toFixed(2)} per=${g.periodicity.toFixed(2)}: unread ${JSON.stringify(findDiag.id)}`); continue; }
+      // a single-zero wheel is far more common, so it gets the benefit of a small doubt
+      const v = g.periodicity + 0.5 * id.agree + (N === 37 ? 0.05 : 0);
+      if (findDiag.trace) findDiag.trace.push(`start a=${E0.a.toFixed(0)} c=(${E0.cx.toFixed(0)},${E0.cy.toFixed(0)}) N=${N} -> a=${g.E.a.toFixed(0)} b=${g.E.b.toFixed(0)} c=(${g.E.cx.toFixed(0)},${g.E.cy.toFixed(0)}) per=${g.periodicity.toFixed(2)} agree=${id.agree.toFixed(2)} v=${v.toFixed(2)}`);
+      cands.push({ g: { ...g, ...id }, v, area: g.E.a * g.E.b });
+      if (v > top) top = v;
     }
-    if (id.agree < 0.5) continue;
-    // of the wheels that read correctly, take the biggest: a small wheel graphic on a
-    // screen overlay, or a second wheel further away, should not win over the main one
-    const area = g.E.a * g.E.b;
-    if (!best || area > 1.3 * best.area || (area > 0.77 * best.area && id.agree > best.agree)) best = { ...g, ...id, area };
+    if (top > 1.35) break; // unmistakable: no need to try the other starts
+  }
+  if (!cands.length) return null;
+  cands.sort((p, q) => q.v - p.v);
+  let best = cands[0];
+  // a separate, clearly bigger wheel that reads nearly as well is the real one: a small
+  // wheel graphic on a screen, or a second wheel further away, should not win
+  for (const c of cands) {
+    const apart = Math.hypot(c.g.E.cx - best.g.E.cx, c.g.E.cy - best.g.E.cy) > 0.8 * Math.max(c.g.E.a, best.g.E.a);
+    if (apart && c.area > 2 * best.area && c.v > 0.85 * best.v) best = c;
   }
   // a half-right lock is worse than none: it would misnumber every pocket
-  if (!best || best.agree < 0.5) return null;
-  const g = pinScale(best, rgba, W, H);
-  const again = identify(g, rgba, W, H); // same reading, in the pinned geometry
-  if (!again || again.type !== best.type || again.agree < 0.5) return null;
+  if (best.g.agree < 0.45 || best.g.periodicity < 0.3) return null;
+  // and a second zero needs strong evidence: 38 evenly spaced pockets, unmistakably
+  if (best.g.N === 38 && best.g.periodicity < 0.7) return null;
+  // twice: the second pass measures along the corrected circles
+  let g = pinScale(best.g, rgba, W, H);
+  if (g !== best.g) { const g2 = pinScale(g, rgba, W, H); if (g2 !== g && g2.J > 0.8 * g.J) g = g2; }
+  const again = identify(g, rgba, W, H, best.g.type); // same reading, in the pinned geometry
+  if (!again || again.agree < 0.45) return null;
+  if (g.codeRadii) again.colourRadii = g.codeRadii;
   return { ...g, ...again };
 }
 
@@ -650,7 +726,7 @@ function sceneSame(a, b) {
 export class WheelLock {
   constructor() {
     this.G = null; this.gen = 0; this.lost = 0; this.cooldown = 0; this.hint = null; this.searches = 0; this.sinceFresh = 0;
-    this.good = null; this.goodSig = null; this.sinceGood = 0; this.typeDoubt = 0;
+    this.good = null; this.goodSig = null; this.sinceGood = 0; this.typeDoubt = 0; this.sincePin = 0;
   }
 
   reset() { this.G = null; this.lost = 0; this.cooldown = 0; this.good = null; this.goodSig = null; }
@@ -658,7 +734,8 @@ export class WheelLock {
   // rough ellipse from taps, used once
   seed(E) { this.hint = E; this.G = null; this.cooldown = 0; }
 
-  update(rgba, W, H) {
+  // busy: a spin is being followed, so skip the occasional heavy re-check (it costs frames)
+  update(rgba, W, H, busy = false) {
     if (this.G) {
       let g = trackWheel(this.G, rgba, W, H);
       const healthy = g && g.J > Math.max(0.2, 0.45 * this.G.Jref);
@@ -679,14 +756,24 @@ export class WheelLock {
         // Following the wheel frame to frame can creep over time. A detection from scratch
         // has no memory, so it cannot creep: once a second, detect afresh and snap to it
         // (as long as it is clearly the same wheel at the same size).
-        if (++this.sinceFresh >= 45) {
+        // Cheap and often: keep the size pinned to the rotor's edge (a couple of ms).
+        if (++this.sincePin >= 15) {
+          this.sincePin = 0;
+          const pnd = pinScale(g, rgba, W, H, true);
+          if (pnd !== g) {
+            const size = Math.sqrt((pnd.E.a * pnd.E.b) / (g.E.a * g.E.b));
+            if (size > 0.85 && size < 1.18) g = blendLock(g, { ...pnd, colourRadii: pnd.codeRadii || g.colourRadii }, 0.35, rgba, W, H);
+          }
+        }
+        // Rarely: a full detection from scratch, as a check on everything else.
+        if (++this.sinceFresh >= 150 && !busy) {
           this.sinceFresh = 0;
           // start from the current ellipse (cheap): the perspective is searched again from
           // nothing and the size is pinned to the coloured ring's edge, which is what creeps
           const f = findWheel(rgba, W, H, { ...g.E });
           // Two fresh looks in a row that read a different kind of wheel, and read it better:
           // the lock was wrong about the wheel. Start again from the fresh one.
-          if (f && f.type !== g.type && f.agree > (g.agree || 0) + 0.03) {
+          if (f && f.type !== g.type) {
             if (++this.typeDoubt >= 2) { this.typeDoubt = 0; this.G = null; this.good = null; this.goodSig = null; this.hint = { ...f.E }; return null; }
           } else this.typeDoubt = 0;
           if (f && f.type === g.type) {

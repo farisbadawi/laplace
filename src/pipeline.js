@@ -28,7 +28,7 @@ export class Pipeline {
 
   // rgba frame of size W x H at time t (seconds)
   process(rgba, W, H, t) {
-    const G = this.lock.update(rgba, W, H);
+    const G = this.lock.update(rgba, W, H, !!this.engine && this.engine.state === 'tracking');
     if (!G) return { t, locked: this.locked, found: false, events: [], state: this.engine ? this.engine.state : 'searching' };
     this.G = G;
     this.lastSeen = t;
