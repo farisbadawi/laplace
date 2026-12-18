@@ -26,9 +26,12 @@ export class Pipeline {
   // forget the wheel and look again (new wheel, or the lock looks wrong)
   relock() { this.lock.reset(); }
 
+  // the frames being fed in are now a crop/zoom of what they were (see WheelLock.remap)
+  remap(x0, y0, k) { this.lock.remap(x0, y0, k); }
+
   // rgba frame of size W x H at time t (seconds)
   process(rgba, W, H, t) {
-    const G = this.lock.update(rgba, W, H, !!this.engine && this.engine.state === 'tracking');
+    const G = this.lock.update(rgba, W, H, !!this.engine && this.engine.state === 'tracking', this.lastConf ?? 1);
     if (!G) return { t, locked: this.locked, found: false, events: [], state: this.engine ? this.engine.state : 'searching' };
     this.G = G;
     this.lastSeen = t;
@@ -46,6 +49,7 @@ export class Pipeline {
     e.flatView = G.E.b / G.E.a < 0.62;
     const hint = e.ballHint(t);
     const m = this.analyzer.process(G, rgba, W, H, t, hint);
+    this.lastConf = m.rotor ? m.rotor.conf : 0;
     // can the camera see a given point of the wheel? (stator coordinates -> inside the picture)
     const ca = Math.cos(m.alpha), sa = Math.sin(m.alpha);
     e.frameTest = (x, y) => {

@@ -337,7 +337,8 @@ export class SpinEngine {
     // the ball may have landed while out of sight: is something sitting in a pocket?
     if (plausible && pocket && !seen && this.pocketVote(s, t, pocket)) {
       // without a proper spin in between, the last spin's pocket again is the old ball
-      const stale = !s.confirmed && this.last && this.last.result !== undefined && this.last.resultIdx === s.voteK && t - (this.last.tResult || 0) < 45;
+      // (while still tracking, with no inward spiral seen, that holds for any spin)
+      const stale = this.last && this.last.result !== undefined && this.last.resultIdx === s.voteK && t - (this.last.tResult || 0) < 45;
       if (!stale) {
         this.commitDrop(s, s.lastSeenT, 'landed', t, events);
         this.setResult(this.wheel.numberAt(s.voteK), t, events, 'auto');
@@ -429,6 +430,8 @@ export class SpinEngine {
           if (m === 'early' && (tracked >= this.opts.lockAfter || (settled && toDrop <= 1.2))) this.lock(t, false, events);
           // late: a few seconds before the predicted drop, when the call starts to mean something
           if (m === 'late' && ((settled && toDrop <= this.opts.lockLead) || tracked > 25)) this.lock(t, false, events);
+          // out of time: an unsettled call is still better than a late one
+          if (!s.locked && m !== 'manual' && toDrop <= 0.8 && tracked >= 2.5) this.lock(t, false, events);
           // With a learned curve the call stops improving well before the drop: once what
           // is still uncertain about the timing is small next to what the wheel itself
           // scatters, waiting gains nothing, so call it.

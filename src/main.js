@@ -77,7 +77,7 @@ function stopSource() {
 function resetForSource(kind) {
   profile = kind === 'sim' ? profiles.sim : profiles.real;
   pipe = makePipe();
-  Object.assign(app, { out: null, lastFound: null, trail: [], lastT: 0, assist: null, frames: 0, foundFrames: 0, searchSince: performance.now(), twinFront: null });
+  Object.assign(app, { out: null, lastFound: null, trail: [], lastT: 0, assist: null, frames: 0, foundFrames: 0, searchSince: performance.now(), twinFront: null, roi: null, FW: 0, FH: 0, wheelShare: 0, zoomSeen: 0 });
   document.querySelectorAll('.sources button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.source === kind)));
   $('intro').hidden = true;
   $('assist').hidden = true;
@@ -93,7 +93,8 @@ async function startCamera(deviceId = null) {
     return;
   }
   stopSource();
-  const base = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } };
+  // as many pixels as the camera has: the analysis zooms onto the wheel, so they all count
+  const base = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
   const want = deviceId ? { ...base, deviceId: { exact: deviceId } } : { ...base, facingMode: { ideal: 'environment' } };
   let stream;
   try {
@@ -169,20 +170,63 @@ function onVideoFrame(meta) {
     if (app.source === 'file' && app.lastT - t > 0.5) { if (pipe.engine) pipe.engine.cancel(); app.lastT = 0; }
     else t = app.lastT + 1 / 240;
   }
-  pctx.drawImage(video, 0, 0, app.W, app.H);
+  const r = app.roi;
+  if (r) pctx.drawImage(video, r.x, r.y, r.w, r.h, 0, 0, app.W, app.H);
+  else pctx.drawImage(video, 0, 0, app.W, app.H);
   processFrame(pctx.getImageData(0, 0, app.W, app.H), t);
+  updateZoom(vw, vh);
 }
 
+// app.FW x app.FH: the whole picture at the size it is laid out and searched (longest side
+// 640). app.W x app.H: the picture actually analysed, which is either the same thing or a
+// box round the wheel taken from the camera's full resolution.
 function setProcSize(vw, vh) {
   const s = 640 / Math.max(vw, vh);
-  const W = Math.round(vw * s), H = Math.round(vh * s);
-  if (W !== app.W || H !== app.H) {
-    app.W = W; app.H = H;
-    proc.width = W; proc.height = H;
-    $('liveView').style.setProperty('--video-shape', `${W} / ${H}`); // phones: fit the box to the video
+  const FW = Math.round(vw * s), FH = Math.round(vh * s);
+  if (FW !== app.FW || FH !== app.FH) {
+    app.FW = FW; app.FH = FH; app.roi = null;
+    setProc(FW, FH);
+    $('liveView').style.setProperty('--video-shape', `${FW} / ${FH}`); // phones: fit the box to the video
     sizeCache.clear();
     pipe.relock(); // phone turned, or a different video: look again
   }
+}
+
+function setProc(W, H) {
+  app.W = W; app.H = H;
+  proc.width = W; proc.height = H;
+}
+
+// Zoom the analysis onto the wheel. A wheel that is small in the picture (camera held back,
+// or a phone held upright) would otherwise be analysed at a fraction of the detail the
+// camera actually has, and the ball would be a couple of pixels. Once the wheel is found,
+// only a box round it (rotor plus the ball track) is analysed, at up to full resolution.
+// The box follows the wheel; the lock is carried across each time the box changes.
+function updateZoom(vw, vh) {
+  const out = app.out, now = performance.now();
+  if (!out || !out.found) {
+    // lost for a while: go back to searching the whole picture
+    if (app.roi && now - (app.zoomSeen || 0) > 1500) { app.roi = null; setProc(app.FW, app.FH); pipe.relock(); }
+    return;
+  }
+  app.zoomSeen = now;
+  const cur = app.roi || { x: 0, y: 0, w: vw, h: vh };
+  const k = cur.w / app.W; // camera pixels per analysed pixel, now
+  const E = out.G.E;
+  const cx = cur.x + E.cx * k, cy = cur.y + E.cy * k, a = Math.max(E.a, E.b) * k; // the wheel, in camera pixels
+  app.wheelShare = a / Math.min(vw, vh);
+  const half = 2.45 * a;
+  const x0 = Math.max(0, cx - half), y0 = Math.max(0, cy - half), x1 = Math.min(vw, cx + half), y1 = Math.min(vh, cy + half);
+  const want = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  if (want.w < 40 || want.h < 40) return;
+  const sc = Math.min(1, 640 / Math.max(want.w, want.h)); // analysed pixels per camera pixel, in the new box
+  if (!app.roi) {
+    if (sc * k < 1.2) return; // the wheel already fills the picture: nothing to gain
+  } else if (Math.abs(want.x - cur.x) < 0.15 * a && Math.abs(want.y - cur.y) < 0.15 * a && Math.abs(want.w - cur.w) < 0.3 * a && Math.abs(want.h - cur.h) < 0.3 * a) return; // still well framed
+  // an analysed point p was at camera point cur + p * k; in the new box that is (cur + p * k - want) * sc
+  pipe.remap((want.x - cur.x) / k, (want.y - cur.y) / k, k * sc);
+  app.roi = want;
+  setProc(Math.max(16, Math.round(want.w * sc)), Math.max(16, Math.round(want.h * sc)));
 }
 
 // ---------------------------------------------------------------- simulator
@@ -299,17 +343,21 @@ function drawLive() {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.fillStyle = '#000';
   g.fillRect(0, 0, w, h);
-  if (!app.W || !app.source) return;
-  const s = Math.min(w / app.W, h / app.H);
-  const ox = (w - app.W * s) / 2, oy = (h - app.H * s) / 2;
+  if (!app.FW || !app.source) return;
+  const s = Math.min(w / app.FW, h / app.FH);
+  const ox = (w - app.FW * s) / 2, oy = (h - app.FH * s) / 2;
   app.view = { s, ox, oy };
   const src = app.assist ? app.assist.canvas : app.source === 'sim' ? app.simCanvas : video;
-  if (src) g.drawImage(src, ox, oy, app.W * s, app.H * s);
+  if (src) g.drawImage(src, ox, oy, app.FW * s, app.FH * s);
   g.save();
-  g.translate(ox, oy);
-  g.scale(s, s);
+  // what the app draws lives in the analysed picture: place that box inside the whole one
+  const r = app.source === 'sim' ? null : app.roi;
+  const f = r ? app.FW / (video.videoWidth || app.FW) : 1; // laid-out pixels per camera pixel
+  const z = r ? (f * r.w) / app.W : 1; // laid-out pixels per analysed pixel
+  g.translate(ox + s * (r ? r.x * f : 0), oy + s * (r ? r.y * f : 0));
+  g.scale(s * z, s * z);
   if (app.assist) drawAssist(g, s);
-  else if (app.out && app.out.found) drawOverlays(g, s, app.out);
+  else if (app.out && app.out.found) drawOverlays(g, s * z, app.out);
   g.restore();
 }
 
@@ -630,6 +678,7 @@ function updateAll() {
   let tip = '';
   if (searching && searchedFor > 4) tip = 'Looking for the ring of red and black numbers. Get the whole ring in the picture and a little closer; more light helps.';
   else if (f && pipe.locked && e && e.rotorStale(tNow) && app.lastT - app.lockedSince > 2) tip = 'The rotor is turning too fast for the camera to read its numbers. Spin it more gently, or add light.';
+  else if (f && pipe.locked && app.source !== 'sim' && app.wheelShare && app.wheelShare < 0.15) tip = 'Move closer: the wheel should fill most of the picture. From this far the ball is only a few pixels wide.';
   else if (f && pipe.locked && f.G.E.b / f.G.E.a < 0.62) tip = 'Hold the camera higher so it looks down on the wheel. From this low the ball is hidden behind the rim for part of each lap.';
   $('tip').hidden = !tip; $('tip').textContent = tip;
   $('relockBtn').hidden = !app.source || !!app.assist;

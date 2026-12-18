@@ -726,7 +726,7 @@ function sceneSame(a, b) {
 export class WheelLock {
   constructor() {
     this.G = null; this.gen = 0; this.lost = 0; this.cooldown = 0; this.hint = null; this.searches = 0; this.sinceFresh = 0;
-    this.good = null; this.goodSig = null; this.sinceGood = 0; this.typeDoubt = 0; this.sincePin = 0;
+    this.good = null; this.goodSig = null; this.sinceGood = 0; this.typeDoubt = 0; this.sincePin = 0; this.unread = 0;
   }
 
   reset() { this.G = null; this.lost = 0; this.cooldown = 0; this.good = null; this.goodSig = null; }
@@ -734,16 +734,47 @@ export class WheelLock {
   // rough ellipse from taps, used once
   seed(E) { this.hint = E; this.G = null; this.cooldown = 0; }
 
+  // The picture the lock lives in has been cropped or zoomed: an old point (x, y) is now at
+  // ((x - x0) * k, (y - y0) * k). Carry the lock across so nothing has to be found again.
+  remap(x0, y0, k) {
+    for (const g of [this.G, this.good]) {
+      if (!g) continue;
+      g.E = { ...g.E, cx: (g.E.cx - x0) * k, cy: (g.E.cy - y0) * k, a: g.E.a * k, b: g.E.b * k };
+      if (g.vel) g.vel = { x: g.vel.x * k, y: g.vel.y * k };
+      const map = makeMap(g.E, g.o);
+      if (map) g.map = map;
+    }
+    this.goodSig = null; this.sinceGood = 8; // the steady-scene picture has to be taken again
+  }
+
   // busy: a spin is being followed, so skip the occasional heavy re-check (it costs frames)
-  update(rgba, W, H, busy = false) {
+  // codeConf: how well the rotor's colour code could be read through this lock on the last
+  // frame (0..1). That is the real test of a lock: evenly spaced edges can be found in the
+  // wrong place, the wheel's own colour order cannot.
+  update(rgba, W, H, busy = false, codeConf = 1) {
     if (this.G) {
+      this.unread = codeConf < 0.25 ? this.unread + 1 : 0;
+      // The code has been unreadable for a while. Either the rotor is spinning too fast to
+      // see (nothing to do but hold), or the lock has slipped off the wheel (the camera
+      // moved). A fresh look from scratch settles it: if it can read the wheel, take it.
+      if (this.unread >= 20 && this.unread % 20 === 0) {
+        const f = findWheel(rgba, W, H);
+        if (f) {
+          f.Jref = f.J; f.gen = ++this.gen; // a new lock: everything measured against the old one starts again
+          this.G = f; this.lost = 0; this.unread = 0; this.sinceFresh = 0; this.sincePin = 0;
+          this.good = { ...f }; this.goodSig = sceneSignature(rgba, W, H, f.E); this.sinceGood = 0;
+          return f;
+        }
+      }
       let g = trackWheel(this.G, rgba, W, H);
-      const healthy = g && g.J > Math.max(0.2, 0.45 * this.G.Jref);
-      const strong = g && g.J > 0.7 * this.G.Jref;
+      // healthy: the pocket edges are still clearly there, or (small or soft pictures, where
+      // edges are faint) the wheel's colour code is being read through this lock just fine
+      const healthy = g && (g.J > Math.max(0.2, 0.45 * this.G.Jref) || (codeConf >= 0.5 && g.J > 0.12));
+      const strong = g && g.J > 0.7 * this.G.Jref && codeConf >= 0.4;
       // The pockets cannot be made out (rotor spinning fast enough to blur, or something in
       // the way) but nothing else in the picture has moved: the wheel is where it was.
       // Hold the last good geometry instead of losing the wheel.
-      if (!strong && this.good) {
+      if (codeConf < 0.25 && this.good && this.goodSig) {
         const now = sceneSignature(rgba, W, H, this.good.E);
         now.mask = this.goodSig.mask;
         if (sceneSame(this.goodSig, now)) {
@@ -753,6 +784,7 @@ export class WheelLock {
         }
       }
       if (healthy) {
+        g.held = false;
         // Following the wheel frame to frame can creep over time. A detection from scratch
         // has no memory, so it cannot creep: once a second, detect afresh and snap to it
         // (as long as it is clearly the same wheel at the same size).
@@ -785,10 +817,11 @@ export class WheelLock {
             else if (f.J > 1.15 * g.J) g = { ...f, vel: null }; // the fresh look is plainly better: trust it
           }
         }
-        g.Jref = 0.97 * this.G.Jref + 0.03 * g.J;
+        // the reference only follows the lock while the wheel can actually be read through it
+        g.Jref = codeConf >= 0.4 ? 0.97 * this.G.Jref + 0.03 * g.J : this.G.Jref;
         g.gen = this.gen;
         this.G = g; this.lost = 0;
-        if (strong && ++this.sinceGood >= 10) {
+        if (healthy && codeConf >= 0.5 && ++this.sinceGood >= 10) {
           this.sinceGood = 0;
           this.good = { ...g };
           this.goodSig = sceneSignature(rgba, W, H, g.E);
@@ -801,7 +834,7 @@ export class WheelLock {
     }
     // Lost it (a hand in the way, a fast rotor), but the picture is back to what it was when
     // the wheel was last seen clearly: it is still there. Pick the old geometry up again.
-    if (this.good) {
+    if (this.good && this.goodSig && this.unread > 0) {
       const now = sceneSignature(rgba, W, H, this.good.E);
       now.mask = this.goodSig.mask;
       if (sceneSame(this.goodSig, now)) {
