@@ -50,7 +50,7 @@ test('the wheel is found automatically, with the right type and zero', () => {
     assert.ok(g, 'wheel found');
     assert.equal(g.type, type);
     assert.equal(g.numDir, 1, 'numbers run clockwise');
-    assert.ok(g.agree > 0.9, `colour order agrees ${g.agree}`);
+    assert.ok(g.agree > 0.5, `colour code match ${g.agree}`);
     // pocket 0 is where the simulator put it
     const phi = sim.rotorAngle(0.7);
     const p = R.project([0.2275 * Math.cos(phi), 0.2275 * Math.sin(phi), -0.06]);
@@ -100,4 +100,72 @@ test('wheel helpers', () => {
   const am = new Wheel('american');
   assert.equal(am.N, 38);
   assert.equal(am.index('00'), 19);
+});
+
+// ---------------------------------------------------------------------------------------
+// The learned slow-down curve
+import { lapSamples, spinCurve, packCurve, learnCurveModel, predictFromCurve, crossing, gIndex } from '../src/curve.js';
+import { Wheel as CurveWheel, TAU as CTAU, wrapPi as cWrap } from '../src/wheel.js';
+
+// a made-up wheel: the ball slows by a law the app is never told, the camera distorts
+// angles round the lap, the ball is hidden for part of every lap
+function fakeSpin(rnd, w0, dir, rotorW, N = 37) {
+  const decel = (w) => 0.004 + 0.03 * w ** 2.4; // turns/s^2, deliberately not the app's formula
+  const wDrop = 0.45, fall = 0.9, offset = 7; // caught by the rotor 0.9 s after leaving the rim, 7 pockets on
+  const t = [], u = [];
+  let w = w0, th = rnd() * CTAU, time = 0, travelled = 0, tDrop = null;
+  const th0 = th;
+  while (w > wDrop) {
+    const seen = ((th % CTAU) + CTAU) % CTAU < 4.2; // blind for a third of the lap
+    if (seen && rnd() < 0.85) {
+      const meas = travelled + 0.08 * Math.sin(th - 1) + 0.006 * (rnd() - 0.5); // distortion + noise
+      t.push(time); u.push(meas);
+    }
+    const dt = 1 / 30;
+    w -= decel(w) * dt; th += dir * w * CTAU * dt; travelled += w * CTAU * dt; time += dt;
+  }
+  tDrop = time;
+  const rotor = { tRef: tDrop, phi: rnd() * CTAU, w: -dir * rotorW * CTAU, a: 0 };
+  return { t, u, dir, thetaRef: th0, tDrop, rotor, land: (tA, uA) => th0 + dir * uA + dir * offset * (CTAU / N) - (rotor.phi + rotor.w * fall) };
+}
+
+test('the slow-down curve is learned from spins and times a new spin from early on', () => {
+  let seed = 11;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const wheel = new CurveWheel('european');
+  const recs = [];
+  const mk = (w0, dir, rw) => {
+    const sp = fakeSpin(rnd, w0, dir, rw);
+    const L = lapSamples(sp.t, sp.u);
+    return { sp, L, curve: spinCurve(L) };
+  };
+  // learn from six spins; results come from the made-up wheel's own rule
+  const first = [];
+  for (let i = 0; i < 6; i++) first.push(mk(1.3 + 0.25 * rnd(), i % 2 ? 1 : -1, 0.25 + 0.25 * rnd()));
+  // which anchor will the model pick? learn once without results to find out, then add them
+  const bare = first.map(({ sp, curve }) => ({ ck: packCurve(curve, sp.tDrop, 0), dir: sp.dir, thetaRef: sp.thetaRef, rotor: sp.rotor }));
+  const kA = learnCurveModel(bare, 37).kA;
+  for (const { sp, L, curve } of first) {
+    const c = crossing(L, kA);
+    const psi = sp.land(c.t, c.u);
+    recs.push({ ck: packCurve(curve, sp.tDrop, 0), dir: sp.dir, thetaRef: sp.thetaRef, rotor: sp.rotor, psiRes: wheel.rotorAngleOfPocket(wheel.pocketAtRotorAngle(psi, 1), 1) });
+  }
+  const model = learnCurveModel(recs, 37);
+  assert.equal(model.kA, kA);
+  assert.equal(model.n, 6);
+  assert.ok(model.sdSeen < 1.2, `landing spread ${model.sdSeen}`);
+  assert.ok(Math.abs(model.D - model.a2d - 0.9) < 0.4, `rotor time ${model.D} against drop at ${model.a2d} + 0.9`);
+  // a new spin, seen only up to 8 s before its anchor
+  const { sp, L } = mk(1.4, 1, 0.33);
+  const truth = crossing(L, kA);
+  const early = L.filter((l) => l.t < truth.t - 8);
+  assert.ok(early.length > 20, 'enough early lap times');
+  const s = { L: early, thetaRef: sp.thetaRef, dir: sp.dir, seed: 3 };
+  const tNow = early[early.length - 1].t;
+  const pred = predictFromCurve(model, s, { tRef: tNow, phi: sp.rotor.phi + sp.rotor.w * (tNow - sp.tDrop), w: sp.rotor.w, a: 0 }, wheel, 1, tNow);
+  assert.ok(pred && pred.curve, 'curve prediction made');
+  assert.ok(Math.abs(pred.tAnchor - truth.t) < 0.12, `anchor timed to ${(pred.tAnchor - truth.t).toFixed(3)} s from 8 s out`);
+  const want = wheel.pocketAtRotorAngle(sp.land(truth.t, truth.u), 1);
+  assert.ok(Math.abs(wheel.pocketDistance(pred.top, want)) <= 3, `called ${pred.top}, truth ${want}`);
+  assert.ok(gIndex(1.2) > kA);
 });

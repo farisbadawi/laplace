@@ -111,14 +111,23 @@ export function redBlobs(rgba, W, H) {
   const st = Math.max(1, Math.round(Math.max(W, H) / 320));
   const w = Math.floor(W / st), h = Math.floor(H / st);
   const mask = new Uint8Array(w * h);
+  // roulette red: strong red, little green or blue (wood and gold have much more green than
+  // blue). How strong "strong" is depends on the picture: a wheel filmed off a screen, or in
+  // poor light, is washed out, so the bar is set from the reddest things actually in view.
+  const red = new Int16Array(w * h), hist = new Uint32Array(256);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = ((y * st) * W + x * st) * 4;
       const r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
-      // roulette red: strong red, little green or blue (wood and gold have much more green than blue)
-      if (r > 80 && r - g - Math.abs(g - b) > 45) mask[y * w + x] = 1;
+      const v = r > 60 ? Math.max(0, Math.min(255, r - g - Math.abs(g - b))) : 0;
+      red[y * w + x] = v; hist[v]++;
     }
   }
+  let acc = 0, top = 255;
+  const want = Math.max(4, Math.round(w * h * 0.005));
+  for (; top > 0; top--) { acc += hist[top]; if (acc >= want) break; }
+  const thr = Math.max(18, Math.min(45, 0.45 * top));
+  for (let i = 0; i < red.length; i++) if (red[i] > thr) mask[i] = 1;
   const blobs = [], stack = [];
   const maxArea = w * h * 0.01;
   for (let i0 = 0; i0 < mask.length; i0++) {
@@ -139,9 +148,10 @@ export function redBlobs(rgba, W, H) {
 }
 
 function ringFromBlobs(blobs) {
-  if (blobs.length < 8) return null;
+  if (blobs.length < 8) return [];
   const rnd = rng(1234 + blobs.length);
   let best = null;
+  const list = [];
   const norm = (E, p) => {
     const c = Math.cos(E.rot), s = Math.sin(E.rot), dx = p.x - E.cx, dy = p.y - E.cy;
     const u = (c * dx + s * dy) / E.a, v = (-s * dx + c * dy) / E.b;
@@ -176,10 +186,17 @@ function ringFromBlobs(blobs) {
       if (s2.inl.length >= s.inl.length) { s = s2; s.E = E2; }
     }
     const val = s.inl.length + 2 * s.cover;
-    if (!best || val > best.val) best = { val, E: s.E || E, n: s.inl.length, cover: s.cover };
-    if (best.n >= 16 && best.cover >= 11) break;
+    const cand = { val, E: s.E || E, n: s.inl.length, cover: s.cover };
+    if (!best || val > best.val) best = cand;
+    // keep a few different-looking candidates: on a wheel with two rings of red cells
+    // (numbers and pockets) the first guess is not always the best place to start
+    const same = (p, q) => Math.hypot(p.E.cx - q.E.cx, p.E.cy - q.E.cy) < 0.08 * q.E.a && Math.abs(p.E.a / q.E.a - 1) < 0.08;
+    const dup = list.findIndex((q) => same(cand, q));
+    if (dup < 0) list.push(cand);
+    else if (val > list[dup].val) list[dup] = cand;
   }
-  return best;
+  list.sort((p, q) => q.val - p.val);
+  return list.slice(0, 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -224,13 +241,13 @@ function refine(g, rgba, W, H, { rounds = 2, scale = 1, NA = 360 } = {}) {
   return g;
 }
 
-function lockFromEllipse(E0, rgba, W, H) {
+function lockFromEllipse(E0, rgba, W, H, forceN = 0) {
   // perspective search at N = 37, then check 38
   const inside0 = [0.94, 0.97, 1, 1.03, 1.06];
   const flat = E0.b / E0.a;
   const vMax = flat > 0.93 ? 0.1 : 0.35;
   let best = null;
-  for (const N of [37, 38]) {
+  for (const N of forceN ? [forceN] : [37, 38]) {
     let bN = null;
     for (let u = -0.1; u <= 0.1001; u += 0.05) {
       for (let v = -vMax; v <= vMax + 1e-6; v += 0.05) {
@@ -240,7 +257,8 @@ function lockFromEllipse(E0, rgba, W, H) {
         if (!bN || r.periodicity > bN.periodicity) bN = { ...r, u, v, N };
       }
     }
-    if (bN && (!best || bN.periodicity > best.periodicity * 1.08)) best = bN;
+    // a single-zero wheel is far more common: 38 has to be clearly the better fit
+    if (bN && (!best || bN.periodicity > best.periodicity * 1.3)) best = bN;
   }
   if (!best || best.periodicity < 0.12) return null;
   let g = { E: { ...E0 }, o: { u: best.u, v: best.v }, N: best.N, inside: inside0, outside: [] };
@@ -289,90 +307,231 @@ function lockFromEllipse(E0, rgba, W, H) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. READ: pocket colours -> zero, wheel type, direction
-function readPockets(g, rgba, W, H) {
-  const N = g.N, pw = TAU / N;
-  const theta0 = -g.phase / N; // a pocket boundary
-  // which radii carry colour? (on many wheels only the number ring is coloured)
-  const tmp = [0, 0, 0];
-  const sampleSlot = (k, rho) => {
-    let r = 0, gg = 0, b = 0, n = 0;
-    for (const f of [-0.25, -0.12, 0, 0.12, 0.25]) {
-      const th = theta0 + (k + 0.5 + f) * pw;
-      const p = g.map.toImage(rho * Math.cos(th), rho * Math.sin(th));
-      if (bilinear(rgba, W, H, p.x, p.y, tmp)) { r += tmp[0]; gg += tmp[1]; b += tmp[2]; n++; }
+// 3. READ: match the whole colour code
+// The order of red, black and green round a roulette wheel is fixed and known. Rather than
+// classifying pockets one at a time, slide the entire known sequence round the measured
+// ring and take the best match. Every pocket votes at once, so numerals, blur and glare
+// cannot shift the answer. The match gives the wheel type, which way the numbers run and
+// the exact angle of pocket 0.
+const NA_C = 720;
+const COS_C = new Float64Array(NA_C), SIN_C = new Float64Array(NA_C);
+for (let a = 0; a < NA_C; a++) { COS_C[a] = Math.cos(((a + 0.5) / NA_C) * TAU); SIN_C[a] = Math.sin(((a + 0.5) / NA_C) * TAU); }
+
+// colour round the ring: red-ness and green-ness at NA_C angles, averaged over a few radii
+export function ringColour(map, radii, rgba, W, H) {
+  const red = new Float64Array(NA_C), green = new Float64Array(NA_C), ok = new Uint8Array(NA_C);
+  const Hm = map.H, tmp = [0, 0, 0];
+  for (let a = 0; a < NA_C; a++) {
+    let r = 0, g = 0, b = 0, n = 0;
+    for (const rho of radii) {
+      const x = rho * COS_C[a], y = rho * SIN_C[a];
+      const w = Hm[2][0] * x + Hm[2][1] * y + Hm[2][2];
+      if (bilinear(rgba, W, H, (Hm[0][0] * x + Hm[0][1] * y + Hm[0][2]) / w, (Hm[1][0] * x + Hm[1][1] * y + Hm[1][2]) / w, tmp)) { r += tmp[0]; g += tmp[1]; b += tmp[2]; n++; }
     }
-    return n ? [r / n, gg / n, b / n] : null;
-  };
-  const redness = (c) => c[0] - c[1] - Math.abs(c[1] - c[2]);
-  let bestRho = [], bestVar = 0;
-  const cand = [];
-  for (let rho = g.rin + 0.03; rho <= 0.975; rho += 0.03) {
-    const vals = [];
-    for (let k = 0; k < N; k++) { const c = sampleSlot(k, rho); if (c) vals.push(redness(c)); }
-    if (vals.length < N * 0.8) continue;
-    const m = vals.reduce((a, b) => a + b, 0) / vals.length;
-    const v = vals.reduce((a, b) => a + (b - m) ** 2, 0) / vals.length;
-    cand.push({ rho, v });
-    if (v > bestVar) bestVar = v;
+    if (!n) continue;
+    r /= n; g /= n; b /= n;
+    ok[a] = 1;
+    red[a] = r - g - Math.abs(g - b);
+    green[a] = g - Math.max(r, b);
   }
-  bestRho = cand.filter((c) => c.v > 0.5 * bestVar).map((c) => c.rho);
-  if (!bestRho.length) return null;
-  const slots = [];
-  for (let k = 0; k < N; k++) {
-    let r = 0, gg = 0, b = 0, n = 0;
-    for (const rho of bestRho) { const c = sampleSlot(k, rho); if (c) { r += c[0]; gg += c[1]; b += c[2]; n++; } }
-    if (!n) return null;
-    const c = [r / n, gg / n, b / n];
-    slots.push({ red: redness(c), green: c[1] - Math.max(c[0], c[2]), c });
-  }
-  const byGreen = slots.map((s, k) => ({ k, g: s.green })).sort((a, b) => b.g - a.g);
-  const reds = slots.map((s) => s.red).sort((a, b) => a - b);
-  const lowMed = reds[Math.floor(N * 0.2)], highMed = reds[Math.floor(N * 0.8)];
-  if (highMed - lowMed < 25) return null; // no red/black contrast: not a wheel (or too blurred)
-  const thr = (lowMed + highMed) / 2;
-  if (byGreen[0].g < 8 || byGreen[0].g < byGreen[3].g + 6) return null; // no green pocket visible
-  const isRed = slots.map((s) => s.red > thr);
-  const tryLayout = (type, z, d) => {
-    const order = LAYOUTS[type].order;
-    if (order.length !== N) return -1;
-    let ok = 0, tot = 0;
-    for (let i = 0; i < N; i++) {
-      const col = colorOf(order[i]);
-      if (col === 'green') continue;
-      const k = (((z + d * i) % N) + N) % N;
-      tot++;
-      if ((col === 'red') === isRed[k]) ok++;
-    }
-    return ok / tot;
-  };
-  const type = N === 38 ? 'american' : 'european';
-  let best = null;
-  const zeros = N === 38 ? [byGreen[0].k, byGreen[1].k] : [byGreen[0].k];
-  for (const z of zeros) {
-    for (const d of [1, -1]) {
-      const agree = tryLayout(type, z, d);
-      // American colours are mirror-symmetric, so prefer the standard clockwise numbering on ties
-      if (!best || agree > best.agree + (d === -1 ? 0.02 : 0)) best = { z, d, agree };
-    }
-  }
-  if (!best || best.agree < 0.8) return null;
-  return { type, numDir: best.d, zeroAngle: theta0 + (best.z + 0.5) * pw, agree: best.agree, colourRadii: bestRho };
+  return { red, green, ok };
 }
 
-// Full detection on one frame. hint: optional rough ellipse (from taps) to skip the blob search.
-export function findWheel(rgba, W, H, hint = null) {
-  let E0 = hint;
-  if (!E0) {
-    const ring = ringFromBlobs(redBlobs(rgba, W, H));
-    if (!ring) return null;
-    E0 = ring.E;
+const TEMPLATES = new Map();
+function template(type, dir) {
+  const key = type + dir;
+  let t = TEMPLATES.get(key);
+  if (t) return t;
+  const order = LAYOUTS[type].order, N = order.length, pw = TAU / N;
+  const red = new Float64Array(NA_C), green = new Float64Array(NA_C);
+  for (let a = 0; a < NA_C; a++) {
+    const th = ((a + 0.5) / NA_C) * TAU;
+    const i = (((Math.round((dir * th) / pw)) % N) + N) % N;
+    const c = colorOf(order[i]);
+    red[a] = c === 'red' ? 1 : c === 'black' ? -1 : -0.4;
+    green[a] = c === 'green' ? 1 : 0;
   }
-  const g = lockFromEllipse(E0, rgba, W, H);
-  if (!g) return null;
-  const id = readPockets(g, rgba, W, H);
-  if (!id) return null;
-  return { ...g, ...id };
+  t = { red: unit(red, null), green: unit(green, null) };
+  TEMPLATES.set(key, t);
+  return t;
+}
+function unit(x, ok) {
+  let s = 0, n = 0;
+  for (let i = 0; i < x.length; i++) if (!ok || ok[i]) { s += x[i]; n++; }
+  const m = n ? s / n : 0;
+  let v = 0;
+  for (let i = 0; i < x.length; i++) if (!ok || ok[i]) v += (x[i] - m) ** 2;
+  const sd = Math.sqrt(v / Math.max(1, n)) || 1;
+  const out = new Float64Array(x.length);
+  for (let i = 0; i < x.length; i++) out[i] = !ok || ok[i] ? (x[i] - m) / sd : 0;
+  return out;
+}
+
+// Best alignment of the known colour code with the measured ring. centre/half (radians):
+// search only near an expected angle; omit for a search all the way round.
+export function matchPattern(col, type, dir, centre = null, half = 0) {
+  const T = template(type, dir);
+  const mr = unit(col.red, col.ok), mg = unit(col.green, col.ok);
+  let nv = 0;
+  for (let a = 0; a < NA_C; a++) nv += col.ok[a];
+  if (nv < NA_C * 0.6) return { score: -1, phi: 0, cr: 0, cg: 0 };
+  let s0 = 0, s1 = NA_C - 1;
+  if (centre !== null) {
+    const c = Math.round((centre / TAU) * NA_C), h = Math.ceil((half / TAU) * NA_C);
+    s0 = c - h; s1 = c + h;
+  }
+  let best = -Infinity, bs = 0, bcr = 0, bcg = 0;
+  const vals = new Map();
+  for (let s = s0; s <= s1; s++) {
+    let cr = 0, cg = 0;
+    const sh = ((s % NA_C) + NA_C) % NA_C;
+    for (let a = 0; a < NA_C; a++) {
+      let j = a - sh;
+      if (j < 0) j += NA_C;
+      cr += mr[a] * T.red[j]; cg += mg[a] * T.green[j];
+    }
+    cr /= nv; cg /= nv;
+    const v = 0.6 * cr + 0.4 * cg;
+    vals.set(s, v);
+    if (v > best) { best = v; bs = s; bcr = cr; bcg = cg; }
+  }
+  const lo = vals.get(bs - 1), hi = vals.get(bs + 1);
+  let sub = 0;
+  if (lo !== undefined && hi !== undefined) {
+    const den = lo - 2 * best + hi;
+    if (den < 0) sub = Math.max(-0.5, Math.min(0.5, (0.5 * (lo - hi)) / den));
+  }
+  // the template's pocket 0 is centred at angle 0; shifting it by s puts pocket 0 at angle s
+  return { score: best, phi: ((bs + sub) / NA_C) * TAU, cr: bcr, cg: bcg };
+}
+
+// which radii carry the colour code? (on many wheels only the number ring is coloured)
+function colourRadii(g, rgba, W, H) {
+  const tmp = [0, 0, 0], cand = [];
+  let top = 0;
+  for (let rho = Math.max(0.45, g.rin - 0.25); rho <= 0.975; rho += 0.035) {
+    let s = 0, s2 = 0, n = 0;
+    for (let a = 0; a < NA_C; a += 4) {
+      const p = g.map.toImage(rho * COS_C[a], rho * SIN_C[a]);
+      if (!bilinear(rgba, W, H, p.x, p.y, tmp)) continue;
+      const v = tmp[0] - tmp[1] - Math.abs(tmp[1] - tmp[2]);
+      s += v; s2 += v * v; n++;
+    }
+    if (n < 120) continue;
+    const sd = Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2));
+    cand.push({ rho, sd });
+    if (sd > top) top = sd;
+  }
+  return { radii: cand.filter((c) => c.sd > 0.6 * top).map((c) => c.rho), strength: top };
+}
+
+function identify(g, rgba, W, H) {
+  const cr = colourRadii(g, rgba, W, H);
+  if (!cr.radii.length || cr.strength < 14) return null; // no red/black contrast: not a wheel, or too washed out
+  const col = ringColour(g.map, cr.radii, rgba, W, H);
+  let best = null;
+  for (const type of ['european', 'american']) {
+    for (const dir of [1, -1]) {
+      const m = matchPattern(col, type, dir);
+      // real wheels are numbered clockwise; an American wheel's colours also read the same
+      // both ways, so the clockwise reading wins ties. A second zero has to earn its place:
+      // the two-zero reading must be clearly the better one.
+      const v = m.score + (dir === 1 ? 0.02 : 0) + (type === 'european' ? 0.05 : 0);
+      if (!best || v > best.v) best = { ...m, v, type, dir };
+    }
+  }
+  findDiag.id = { score: +best.score.toFixed(2), cr: +best.cr.toFixed(2), cg: +best.cg.toFixed(2), type: best.type, dir: best.dir, strength: +cr.strength.toFixed(0), radii: cr.radii.map((r) => +r.toFixed(2)), per: g.periodicity && +g.periodicity.toFixed(2), N: g.N };
+  // The green zero must show, unless the red/black order alone matches so well that there
+  // is no doubt (on some wheels the green pocket is dark, or the ball is sitting on it).
+  if (!best || best.score < 0.42 || (best.cg < 0.2 && best.cr < 0.78)) return null;
+  return { type: best.type, N: LAYOUTS[best.type].order.length, numDir: best.dir, zeroAngle: best.phi, agree: best.score, colourRadii: cr.radii };
+}
+
+// The wheel's size is pinned to something physical: the outer edge of the coloured ring,
+// where the red/black code stops. Find where the colour contrast falls to half and make
+// that radius exactly 1, so the scale cannot wander from frame to frame.
+function pinScale(g, rgba, W, H) {
+  const tmp = [0, 0, 0], prof = [];
+  let plateau = 0;
+  for (let rho = 0.7; rho <= 1.4001; rho += 0.0125) {
+    let s = 0, s2 = 0, n = 0;
+    for (let a = 0; a < NA_C; a += 4) {
+      const p = g.map.toImage(rho * COS_C[a], rho * SIN_C[a]);
+      if (!bilinear(rgba, W, H, p.x, p.y, tmp)) continue;
+      const v = tmp[0] - tmp[1] - Math.abs(tmp[1] - tmp[2]);
+      s += v; s2 += v * v; n++;
+    }
+    const sd = n >= 100 ? Math.sqrt(Math.max(0, s2 / n - (s / n) ** 2)) : 0;
+    prof.push({ rho, sd });
+    if (rho < 1.1 && sd > plateau) plateau = sd;
+  }
+  if (plateau < 10) return g;
+  let edge = null;
+  for (let i = prof.length - 2; i >= 0; i--) {
+    if (prof[i].sd >= 0.5 * plateau && prof[i + 1].sd < 0.5 * plateau) {
+      const f = (prof[i].sd - 0.5 * plateau) / Math.max(1e-6, prof[i].sd - prof[i + 1].sd);
+      edge = prof[i].rho + f * 0.0125;
+      break;
+    }
+  }
+  if (!edge || edge < 0.8 || edge > 1.3) return g;
+  const pts = [];
+  for (let i = 0; i < 48; i++) pts.push(g.map.toImage(edge * Math.cos((i / 48) * TAU), edge * Math.sin((i / 48) * TAU)));
+  const E = fitEllipse(pts);
+  if (!E) return g;
+  const c0 = g.map.toImage(0, 0), cs = Math.cos(E.rot), sn = Math.sin(E.rot);
+  const o = { u: (cs * (c0.x - E.cx) + sn * (c0.y - E.cy)) / E.a, v: (-sn * (c0.x - E.cx) + cs * (c0.y - E.cy)) / E.b };
+  const rin = Math.min(0.9, g.rin / edge), span = 1 - rin;
+  const out = { ...g, E, o, rin, inside: [rin + span * 0.2, rin + span * 0.5, rin + span * 0.8], outside: [1.07, Math.max(0.2, rin - 0.08)] };
+  const r = evalAt(out, rgba, W, H, 360);
+  if (r.J < 0) return g;
+  return Object.assign(out, { J: r.J, periodicity: r.periodicity, contrast: r.contrast, phase: r.phase, map: r.map });
+}
+
+export const findDiag = { stage: '' };
+
+export function findWheel(rgba, W, H, hint = null) {
+  let starts = [];
+  findDiag.stage = 'blobs';
+  if (hint) starts = [hint];
+  else {
+    const blobs = redBlobs(rgba, W, H);
+    findDiag.blobs = blobs.length;
+    const rings = ringFromBlobs(blobs);
+    if (!rings.length) return null;
+    starts = rings.map((r) => r.E);
+    // the same centre one ring further in or out, in case the guess sat on the wrong ring
+    for (const f of [0.82, 1.22]) starts.push({ ...rings[0].E, a: rings[0].E.a * f, b: rings[0].E.b * f });
+  }
+  // Lock from each start and let the colour code judge: only correct geometry makes the
+  // known red/black/green order line up all the way round.
+  let best = null;
+  for (const E0 of starts) {
+    findDiag.stage = 'lock';
+    let g = lockFromEllipse(E0, rgba, W, H);
+    if (!g) continue;
+    findDiag.stage = 'read';
+    let id = identify(g, rgba, W, H);
+    if (!id) continue;
+    if (id.N !== g.N) {
+      // the colour code says the other wheel type: lock again with the right pocket count
+      g = lockFromEllipse(E0, rgba, W, H, id.N);
+      if (!g) continue;
+      id = identify(g, rgba, W, H);
+      if (!id || id.N !== g.N) continue;
+    }
+    if (id.agree < 0.5) continue;
+    // of the wheels that read correctly, take the biggest: a small wheel graphic on a
+    // screen overlay, or a second wheel further away, should not win over the main one
+    const area = g.E.a * g.E.b;
+    if (!best || area > 1.3 * best.area || (area > 0.77 * best.area && id.agree > best.agree)) best = { ...g, ...id, area };
+  }
+  // a half-right lock is worse than none: it would misnumber every pocket
+  if (!best || best.agree < 0.5) return null;
+  const g = pinScale(best, rgba, W, H);
+  const again = identify(g, rgba, W, H); // same reading, in the pinned geometry
+  if (!again || again.type !== best.type || again.agree < 0.5) return null;
+  return { ...g, ...again };
 }
 
 // 4. TRACK: follow the wheel from the previous frame's geometry.
@@ -416,28 +575,153 @@ export function trackWheel(prev, rgba, W, H) {
 }
 
 // Keeps the lock alive across frames; re-finds the wheel if it is lost.
+// A lock part-way between two locks of the same wheel: blend where each puts the ring's
+// outer edge and its centre in the picture, then rebuild.
+function blendLock(g, f, k, rgba, W, H) {
+  const pts = [];
+  for (let i = 0; i < 48; i++) {
+    const c = Math.cos((i / 48) * TAU), s = Math.sin((i / 48) * TAU);
+    const p = g.map.toImage(c, s), q = f.map.toImage(c, s);
+    pts.push({ x: p.x + k * (q.x - p.x), y: p.y + k * (q.y - p.y) });
+  }
+  const E = fitEllipse(pts);
+  if (!E) return g;
+  const c0 = g.map.toImage(0, 0), c1 = f.map.toImage(0, 0);
+  const cx = c0.x + k * (c1.x - c0.x), cy = c0.y + k * (c1.y - c0.y);
+  const cs = Math.cos(E.rot), sn = Math.sin(E.rot);
+  const o = { u: (cs * (cx - E.cx) + sn * (cy - E.cy)) / E.a, v: (-sn * (cx - E.cx) + cs * (cy - E.cy)) / E.b };
+  const rin = g.rin + k * (f.rin - g.rin), span = 1 - rin;
+  const out = { ...g, E, o, rin, inside: [rin + span * 0.2, rin + span * 0.5, rin + span * 0.8], outside: [1.07, Math.max(0.2, rin - 0.08)], colourRadii: f.colourRadii };
+  const r = evalAt(out, rgba, W, H, 360);
+  if (!(r.J > 0.8 * g.J)) return g;
+  return Object.assign(out, { J: r.J, periodicity: r.periodicity, contrast: r.contrast, phase: r.phase, map: r.map });
+}
+
+// A coarse grey picture of everything outside the rotor: the bowl, the table, the room.
+// If it has not changed, the camera has not moved.
+const SW = 48, SH = 27;
+export const sceneDiag = { corr: 0, ad: 0 };
+function sceneSignature(rgba, W, H, E) {
+  const sig = new Float32Array(SW * SH), mask = new Uint8Array(SW * SH);
+  const cs = Math.cos(E.rot), sn = Math.sin(E.rot);
+  for (let j = 0; j < SH; j++) {
+    for (let i = 0; i < SW; i++) {
+      const x = ((i + 0.5) / SW) * W, y = ((j + 0.5) / SH) * H;
+      let v = 0, n = 0;
+      for (let dy = -2; dy <= 2; dy += 2) for (let dx = -2; dx <= 2; dx += 2) {
+        const xi = Math.min(W - 1, Math.max(0, Math.round(x + dx))), yi = Math.min(H - 1, Math.max(0, Math.round(y + dy)));
+        const k = (yi * W + xi) * 4;
+        v += rgba[k] + 2 * rgba[k + 1] + rgba[k + 2]; n += 4;
+      }
+      sig[j * SW + i] = v / n;
+      const u = (cs * (x - E.cx) + sn * (y - E.cy)) / (1.12 * E.a), w = (-sn * (x - E.cx) + cs * (y - E.cy)) / (1.12 * E.b);
+      mask[j * SW + i] = u * u + w * w > 1 ? 1 : 0;
+    }
+  }
+  return { sig, mask };
+}
+// Same camera position? Compare cell by cell, after allowing for an overall change in
+// brightness. Most cells must be unchanged, and in particular most of the cells that sit on
+// an edge (those change first if the camera shifts). Something new in part of the picture
+// (a hand, an object put down) does not count as the camera moving.
+function sceneSame(a, b) {
+  const n = a.sig.length, d = [];
+  for (let i = 0; i < n; i++) if (a.mask[i]) d.push(b.sig[i] - a.sig[i]);
+  if (d.length < 80) return false;
+  const off = d.slice().sort((p, q) => p - q)[d.length >> 1];
+  let ok = 0, tot = 0, eOk = 0, eTot = 0;
+  const edges = [];
+  for (let i = 0; i < n; i++) {
+    if (!a.mask[i]) continue;
+    const x = i % SW, y = (i / SW) | 0;
+    const e = Math.abs(a.sig[y * SW + Math.min(SW - 1, x + 1)] - a.sig[y * SW + Math.max(0, x - 1)]) + Math.abs(a.sig[Math.min(SH - 1, y + 1) * SW + x] - a.sig[Math.max(0, y - 1) * SW + x]);
+    edges.push({ i, e });
+  }
+  const cut = edges.map((q) => q.e).sort((p, q) => p - q)[Math.floor(edges.length * 0.7)];
+  for (const { i, e } of edges) {
+    const good = Math.abs(b.sig[i] - a.sig[i] - off) < 9 + 0.2 * e;
+    tot++; if (good) ok++;
+    if (e >= cut && e > 12) { eTot++; if (good) eOk++; }
+  }
+  sceneDiag.corr = ok / tot; sceneDiag.ad = eTot ? eOk / eTot : 1;
+  return ok / tot > 0.7 && (eTot < 20 || eOk / eTot > 0.75);
+}
+
 export class WheelLock {
   constructor() {
-    this.G = null; this.gen = 0; this.lost = 0; this.cooldown = 0; this.hint = null; this.searches = 0;
+    this.G = null; this.gen = 0; this.lost = 0; this.cooldown = 0; this.hint = null; this.searches = 0; this.sinceFresh = 0;
+    this.good = null; this.goodSig = null; this.sinceGood = 0; this.typeDoubt = 0;
   }
 
-  reset() { this.G = null; this.lost = 0; this.cooldown = 0; }
+  reset() { this.G = null; this.lost = 0; this.cooldown = 0; this.good = null; this.goodSig = null; }
 
   // rough ellipse from taps, used once
   seed(E) { this.hint = E; this.G = null; this.cooldown = 0; }
 
   update(rgba, W, H) {
     if (this.G) {
-      const g = trackWheel(this.G, rgba, W, H);
-      if (g && g.J > Math.max(0.2, 0.45 * this.G.Jref)) {
+      let g = trackWheel(this.G, rgba, W, H);
+      const healthy = g && g.J > Math.max(0.2, 0.45 * this.G.Jref);
+      const strong = g && g.J > 0.7 * this.G.Jref;
+      // The pockets cannot be made out (rotor spinning fast enough to blur, or something in
+      // the way) but nothing else in the picture has moved: the wheel is where it was.
+      // Hold the last good geometry instead of losing the wheel.
+      if (!strong && this.good) {
+        const now = sceneSignature(rgba, W, H, this.good.E);
+        now.mask = this.goodSig.mask;
+        if (sceneSame(this.goodSig, now)) {
+          const h = { ...this.good, held: true, vel: null, gen: this.gen, Jref: this.G.Jref };
+          this.G = h; this.lost = 0;
+          return h;
+        }
+      }
+      if (healthy) {
+        // Following the wheel frame to frame can creep over time. A detection from scratch
+        // has no memory, so it cannot creep: once a second, detect afresh and snap to it
+        // (as long as it is clearly the same wheel at the same size).
+        if (++this.sinceFresh >= 45) {
+          this.sinceFresh = 0;
+          // start from the current ellipse (cheap): the perspective is searched again from
+          // nothing and the size is pinned to the coloured ring's edge, which is what creeps
+          const f = findWheel(rgba, W, H, { ...g.E });
+          // Two fresh looks in a row that read a different kind of wheel, and read it better:
+          // the lock was wrong about the wheel. Start again from the fresh one.
+          if (f && f.type !== g.type && f.agree > (g.agree || 0) + 0.03) {
+            if (++this.typeDoubt >= 2) { this.typeDoubt = 0; this.G = null; this.good = null; this.goodSig = null; this.hint = { ...f.E }; return null; }
+          } else this.typeDoubt = 0;
+          if (f && f.type === g.type) {
+            const size = Math.sqrt((f.E.a * f.E.b) / (g.E.a * g.E.b));
+            const far = Math.hypot(f.E.cx - g.E.cx, f.E.cy - g.E.cy) / g.E.a;
+            // same wheel, same size: lean towards the fresh look rather than jumping to it,
+            // so the geometry cannot creep but also never jolts the ball's measured radius
+            if (size > 0.93 && size < 1.07 && far < 0.2 && f.J > 0.85 * g.J) g = blendLock(g, f, 0.3, rgba, W, H);
+            else if (f.J > 1.15 * g.J) g = { ...f, vel: null }; // the fresh look is plainly better: trust it
+          }
+        }
         g.Jref = 0.97 * this.G.Jref + 0.03 * g.J;
         g.gen = this.gen;
         this.G = g; this.lost = 0;
+        if (strong && ++this.sinceGood >= 10) {
+          this.sinceGood = 0;
+          this.good = { ...g };
+          this.goodSig = sceneSignature(rgba, W, H, g.E);
+        }
         return g;
       }
       this.lost++;
       if (this.lost < 10) return null; // brief blur or occlusion: hold and retry
       this.G = null;
+    }
+    // Lost it (a hand in the way, a fast rotor), but the picture is back to what it was when
+    // the wheel was last seen clearly: it is still there. Pick the old geometry up again.
+    if (this.good) {
+      const now = sceneSignature(rgba, W, H, this.good.E);
+      now.mask = this.goodSig.mask;
+      if (sceneSame(this.goodSig, now)) {
+        const h = { ...this.good, held: true, vel: null, gen: this.gen, Jref: this.good.Jref || this.good.J };
+        this.G = h; this.lost = 0;
+        return h;
+      }
     }
     if (this.cooldown-- > 0) return null;
     this.searches++;
@@ -446,6 +730,7 @@ export class WheelLock {
     if (!g) { this.cooldown = 3; return null; }
     g.Jref = g.J; g.gen = ++this.gen;
     this.G = g; this.lost = 0; this.searches = 0;
+    this.good = { ...g }; this.goodSig = sceneSignature(rgba, W, H, g.E); this.sinceGood = 0;
     return g;
   }
 }

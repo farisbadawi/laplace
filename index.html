@@ -52,7 +52,6 @@
       <div class="understage">
         <span id="sourceLabel">No source</span>
         <span class="spacer"></span>
-        <button type="button" class="text-btn" id="assistBtn" hidden>Help it find the wheel</button>
         <button type="button" class="text-btn" id="relockBtn" hidden>Find the wheel again</button>
       </div>
     </section>
@@ -115,15 +114,15 @@
       <h2 id="settingsTitle">Settings</h2>
       <label>When to lock the call
         <select id="setLock">
-          <option value="auto">A few seconds before the drop</option>
-          <option value="early">A fixed time after the launch</option>
+          <option value="late">As soon as the call stops improving</option>
+          <option value="early">Always three seconds into the spin</option>
           <option value="manual">Only when I press Space</option>
         </select>
       </label>
       <label id="lockLeadRow">Seconds before the drop
         <input id="setLockLead" type="number" min="1" max="8" step="0.5">
       </label>
-      <label id="lockAfterRow">Seconds after the launch
+      <label id="lockAfterRow">Seconds into the spin
         <input id="setLockAfter" type="number" min="1.5" max="10" step="0.5">
       </label>
       <label>Wheel size, a starting guess before any spins are seen

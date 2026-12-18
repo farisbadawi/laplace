@@ -2,6 +2,7 @@
 // calibration, the wheel is found automatically), compare with the known truth.
 //   node test/sim-eval.mjs [--spins 12] [--cam high|mid|low|all] [--truth ideal] [--shake 0|1|2] [--type american]
 
+import { crossing } from '../src/curve.js';
 import { WheelSim, GEOM, TRUE_WHEEL } from '../src/synth/sim.js';
 import { WheelRenderer } from '../src/synth/render.js';
 import { HandShake } from '../src/synth/shake.js';
@@ -35,7 +36,7 @@ function runCamera(camName) {
   const shake = SHAKE ? new HandShake({ W: R.W, H: R.H, amount: SHAKE, seed: SEED + 5 }) : null;
   const profile = new WheelProfile(new MemStore());
   profile.setPreset('casino');
-  const pipe = new Pipeline({ profile, opts: { lockMode: args.lock || 'auto' } });
+  const pipe = new Pipeline({ profile, opts: { lockMode: args.lock || 'late' } });
   const rows = [];
   let t = 0.5, nextLaunch = null, spinIdx = 0, cur = null;
   let procMs = 0, frames = 0, found = 0, firstLock = null, relocks = 0, lastGen = -1, maxMs = 0;
@@ -61,9 +62,11 @@ function runCamera(camName) {
       const b = sim.ball(t);
       if (b.phase === 'rim' && t > cur.truth.tLaunch + 0.2) {
         cur.rimFrames++;
-        if (out.found && out.ball.found) {
-          // ball angle relative to pocket 0, which does not depend on any frame convention
-          const app = pipe.engine.toTrack(out.ball).angle - out.rotor.phi;
+        const sp = pipe.engine && pipe.engine.spin;
+        if (out.found && sp && sp.t.length && Math.abs(sp.t[sp.t.length - 1] - t) < 1e-6) {
+          // the engine's own sighting of the ball this frame, as an angle relative to pocket 0
+          // (which does not depend on any frame convention)
+          const app = sp.th[sp.th.length - 1] - out.rotor.phi;
           const e = wrapPi(app + (b.th - sim.rotorAngle(t)));
           if (Math.abs(e) < 0.4) { cur.rel.push(e); cur.seen++; }
         }
@@ -94,6 +97,9 @@ function runCamera(camName) {
           auto: !cur.manual, autoRight: !cur.manual && cur.result.number === tru,
           relBias: mean * 180 / Math.PI, relRms: rms(cur.rel.map((e) => e - mean)) * 180 / Math.PI,
           seen: cur.rimFrames ? cur.seen / cur.rimFrames : 0,
+          src: L ? L.source : '-', rotSpan: L ? L.rotSpan : null, rotSigma: L ? L.rotSigma : null, sigPre: L ? L.sigPre : null, sigLand: L ? L.sigLand : null,
+          lastDist: (() => { const sp = pipe.engine.last; if (!sp || !sp.timeline.length) return null; return wheel.pocketDistance(sp.timeline[sp.timeline.length - 1].top, cur.truth.pocket); })(),
+          anchorErr: (() => { const sp = pipe.engine.last; if (!L || !L.tAnchor || !sp || !sp.model) return null; const own = crossing(sp.L, sp.model.kA); return own ? { dt: L.tAnchor - own.t, du: (L.uAnchor - own.u) / TAU * 37, own: L.own, lead: own.t - L.t } : null; })(),
         });
         spinIdx++; cur = null; nextLaunch = t + 2.0;
       }
@@ -114,10 +120,12 @@ for (const cam of camList) {
   console.log(`\n== camera ${cam}, shake ${SHAKE}: found the wheel in ${f(r.firstLock, 2)} s, read it as ${r.type}, locked ${f(r.lockRate * 100, 1)}% of frames, re-locks ${r.relocks}, ${f(r.ms)} ms/frame (worst ${f(r.maxMs, 0)}), ran ${((Date.now() - t0) / 1000).toFixed(0)} s`);
   console.log('spin truth call hit win5 pTrue  topP dist  lead dropErr  angleBias angleRms seen  result');
   for (const x of r.rows) {
-    console.log(`${String(x.spin).padStart(4)} ${x.truth.padStart(5)} ${String(x.call).padStart(4)} ${x.exact ? ' Y ' : ' . '} ${x.win5 ? ' Y  ' : ' .  '} ${f(x.pTrue * 100).padStart(5)} ${f(x.topP * 100).padStart(5)} ${String(x.dist ?? '-').padStart(4)} ${f(x.lead).padStart(5)} ${f(x.dropErr, 2).padStart(7)} ${f(x.relBias, 2).padStart(9)} ${f(x.relRms, 2).padStart(8)} ${f(x.seen * 100, 0).padStart(4)}%  ${x.auto ? (x.autoRight ? 'read ok' : 'READ WRONG') : 'typed'}`);
+    console.log(`${String(x.spin).padStart(4)} ${x.truth.padStart(5)} ${String(x.call).padStart(4)} ${x.exact ? ' Y ' : ' . '} ${x.win5 ? ' Y  ' : ' .  '} ${f(x.pTrue * 100).padStart(5)} ${f(x.topP * 100).padStart(5)} ${String(x.dist ?? '-').padStart(4)} ${f(x.lead).padStart(5)} ${f(x.dropErr, 2).padStart(7)} ${f(x.relBias, 2).padStart(9)} ${f(x.relRms, 2).padStart(8)} ${f(x.seen * 100, 0).padStart(4)}%  ${x.auto ? (x.autoRight ? 'read ok' : 'READ WRONG') : 'typed'}${process.env.DEBUG ? `  ${x.src} pre ${f(x.sigPre)} land ${f(x.sigLand)} last-call dist ${x.lastDist} rotor fit span ${f(x.rotSpan)} s sigma ${f(x.rotSigma, 4)} ${x.anchorErr ? `anchor timing err ${f(x.anchorErr.dt, 3)} s, position err ${f(x.anchorErr.du)} pockets, locked ${f(x.anchorErr.lead)} s before anchor${x.anchorErr.own ? ' (own)' : ''}` : ''}` : ''}`);
   }
   const pr = r.profile.priors();
   console.log(`learned: drop speed ${(Math.exp(pr.lwc.mu) / TAU).toFixed(3)} rev/s (true ${(TRUTH.wc / TAU).toFixed(3)}), landing spread ${(pr.fwd.sd / (TAU / 37)).toFixed(1)} pockets`);
+  const cm = r.profile.curveModel ? r.profile.curveModel(r.type === 'american' ? 38 : 37) : null;
+  if (cm) console.log(`curve model: anchor ${cm.wA.toFixed(3)} rev/s, anchor to drop ${cm.a2d.toFixed(2)} s, rotor time D ${cm.D.toFixed(2)} s, landing spread ${cm.sdSeen?.toFixed(1)} (used ${cm.sd.toFixed(1)}) pockets from ${cm.n} spins; residuals ${(cm.ys || []).map((y) => y.toFixed(1)).join(' ')}; rotor speeds ${r.profile.spins.map((q) => q.rotor ? (q.rotor.w / TAU).toFixed(2) : '-').join(' ')}`);
 }
 const summ = (rs, label) => {
   const n = rs.length;

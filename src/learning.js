@@ -5,15 +5,19 @@
 //   - forward offset: how far past the drop point, on the rotor, the ball usually ends up
 //   - tilt: whether the ball tends to fall at one side of the wheel
 
+import { learnCurveModel } from './curve.js';
 import { wrapPi } from './wheel.js';
 import { toCritical } from './physics.js';
 
 // Cold-start guesses. These are educated estimates, not measurements: with no practice
 // the app is honest that its confidence is low, and it learns from the first spin on.
 export const PRESETS = {
-  casino: { label: 'Casino wheel (about 80 cm)', lwc: Math.log(4.5), la: Math.log(0.35), lb: Math.log(0.0045), tauF: 1.2, fwd: 4.4 },
-  tabletop: { label: 'Tabletop wheel (about 45 cm)', lwc: Math.log(6.3), la: Math.log(0.8), lb: Math.log(0.006), tauF: 0.8, fwd: 4.0 },
-  toy: { label: 'Toy wheel (about 30 cm)', lwc: Math.log(7.9), la: Math.log(1.5), lb: Math.log(0.008), tauF: 0.6, fwd: 3.8 },
+  // Measured on real casino wheels (a Cammegh wheel over 18 spins, and an automated wheel):
+  // the ball leaves the rim at about 0.43 rev/s and slows almost purely by air drag.
+  casino: { label: 'Casino wheel (about 80 cm)', lwc: Math.log(2.75), la: Math.log(0.015), lb: Math.log(0.009), tauF: 1.0, fwd: 0 },
+  // Smaller wheels: scaled guesses, not measurements. They are replaced by what is learned.
+  tabletop: { label: 'Tabletop wheel (about 45 cm)', lwc: Math.log(3.7), la: Math.log(0.05), lb: Math.log(0.012), tauF: 0.8, fwd: 0 },
+  toy: { label: 'Toy wheel (about 30 cm)', lwc: Math.log(4.6), la: Math.log(0.1), lb: Math.log(0.016), tauF: 0.6, fwd: 0 },
 };
 
 const KEY = 'laplace.profile.v1';
@@ -88,12 +92,21 @@ export class WheelProfile {
 
   addSpin(rec) { this.spins.push(rec); this.save(); }
 
+  // The wheel's learned slow-down curve and landing habit (see curve.js); null until a
+  // spin has been watched to the end.
+  curveModel(N) {
+    const last = this.spins[this.spins.length - 1];
+    const key = `${this.spins.length}:${N}:${last ? last.at : 0}:${last ? last.result : ''}`;
+    if (this._cmKey !== key) { this._cmKey = key; this._cm = learnCurveModel(this.spins, N); }
+    return this._cm;
+  }
+
   // Priors the predictor and the fitter use for the next spin.
   priors() {
     const P = PRESETS[this.preset];
     const drops = this.spins.filter((s) => Number.isFinite(s.lwc));
     const fits = this.spins.filter((s) => Number.isFinite(s.la) && Number.isFinite(s.lb));
-    const lwc = learnGaussian(drops.map((s) => s.lwc), P.lwc, 0.3, 0.04);
+    const lwc = learnGaussian(drops.map((s) => s.lwc), P.lwc, 0.35, 0.04);
     const la = learnGaussian(fits.map((s) => s.la), P.la, 1.0, 0.12);
     const lb = learnGaussian(fits.map((s) => s.lb), P.lb, 1.5, 0.2);
     const tilt = this.tilt(drops);
@@ -102,7 +115,7 @@ export class WheelProfile {
     // same drop speed the predictor will use. This keeps learning and predicting
     // consistent, and stops drop-detection jitter from leaking into what is learned.
     const fwdVals = this.spins.map((s) => forwardOffset(s, lwc.mu, tilt, tauF.mu)).filter(Number.isFinite);
-    const fwd = learnCircular(fwdVals, P.fwd, 1.2, 0.45);
+    const fwd = learnCircular(fwdVals, P.fwd, 2.5, 0.6);
     return {
       preset: this.preset,
       lwc, la, lb, fwd,

@@ -10,6 +10,42 @@
 //  result       bright spot riding with the rotor inside the pocket ring
 
 import { bilinear } from './geometry.js';
+import { ringColour, matchPattern } from './wheelfind.js';
+
+// Where is the green smudge on a blurred ring? col: {green, ok} round the ring.
+// near: expected angle (needed on a wheel with two zeros, which look the same blurred).
+function greenSmear(col, N, near, twoZeros) {
+  const n = col.green.length, half = Math.round((n / N) * 1.5);
+  // running mean over three pockets
+  const sm = new Float64Array(n);
+  let acc = 0, cnt = 0;
+  for (let k = -half; k <= half; k++) { const j = ((k % n) + n) % n; if (col.ok[j]) { acc += col.green[j]; cnt++; } }
+  for (let a = 0; a < n; a++) {
+    sm[a] = cnt ? acc / cnt : 0;
+    const out = (((a - half) % n) + n) % n, inn = (a + half + 1) % n;
+    if (col.ok[out]) { acc -= col.green[out]; cnt--; }
+    if (col.ok[inn]) { acc += col.green[inn]; cnt++; }
+  }
+  const sorted = Array.from(sm).sort((p, q) => p - q);
+  const med = sorted[n >> 1], mad = sorted.map((v) => Math.abs(v - med)).sort((p, q) => p - q)[n >> 1] + 0.5;
+  let best = -1, bv = -Infinity;
+  for (let a = 0; a < n; a++) {
+    if (near !== null && near !== undefined) {
+      const d = Math.abs(wrapPi((a + 0.5) / n * TAU - near));
+      if (d > 0.6) continue;
+    }
+    if (sm[a] > bv) { bv = sm[a]; best = a; }
+  }
+  if (best < 0) return null;
+  if (twoZeros && (near === null || near === undefined)) return null; // cannot tell 0 from 00 without history
+  const z = (bv - med) / (1.4826 * mad);
+  if (z < 7 || bv - med < 8) return null;
+  // centre of mass of the smudge around the peak
+  let sw = 0, sx = 0;
+  for (let k = -2 * half; k <= 2 * half; k++) { const j = (((best + k) % n) + n) % n; const w = Math.max(0, sm[j] - med - 0.5 * (bv - med)); sw += w; sx += w * k; }
+  const c = best + (sw > 0 ? sx / sw : 0);
+  return { phi: ((c + 0.5) / n) * TAU, conf: Math.min(0.6, 0.3 + z / 60) };
+}
 import { TAU, wrapPi } from './wheel.js';
 
 const NA_R = 512;
@@ -39,60 +75,35 @@ export class Analyzer {
   }
 
   // ---- rotor ----------------------------------------------------------------
-  // Rotor angle without any reference picture. The lock already knows exactly where the
-  // pocket boundaries are this frame (the phase of the pocket comb): that gives the angle
-  // to a fraction of a pocket. Which pocket is which comes from the one thing on the ring
-  // that is unique and survives motion blur: the green 0.
+  // Rotor angle with no reference picture: slide the wheel's known colour code (the fixed
+  // order of red, black and green) round the ring as it looks this frame and take the best
+  // match. All the pockets vote, so numerals, blur and glare cannot pull it off.
   measureRotor(G, rgba, W, H, t) {
-    const N = G.N, pw = TAU / N, tmp = [0, 0, 0];
-    const theta0 = -G.phase / N;
-    const green = new Float64Array(N), red = new Float64Array(N);
-    for (let k = 0; k < N; k++) {
-      let r = 0, g = 0, b = 0, n = 0;
-      for (const f of [-0.2, 0, 0.2]) {
-        const th = theta0 + (k + 0.5 + f) * pw, c = Math.cos(th), sn = Math.sin(th);
-        for (const rho of G.colourRadii) {
-          const p = G.map.toImage(rho * c, rho * sn);
-          if (bilinear(rgba, W, H, p.x, p.y, tmp)) { r += tmp[0]; g += tmp[1]; b += tmp[2]; n++; }
-        }
-      }
-      green[k] = n ? (g - Math.max(r, b)) / n : -999;
-      red[k] = n ? (r - g - Math.abs(g - b)) / n : 0;
-    }
-    // where we expect pocket 0 by now
+    const pw = TAU / G.N;
+    const col = ringColour(G.map, G.colourRadii, rgba, W, H);
     let pred = null;
     if (this.lastPhi !== null) pred = this.lastPhi + this.rotorRate * (t - this.lastT);
-    else pred = G.zeroAngle;
-    const order = Array.from(green.keys()).sort((a, b) => green[b] - green[a]);
-    const angOf = (k) => theta0 + (k + 0.5) * pw;
-    const off = (k) => Math.abs(wrapPi(angOf(k) - pred));
-    let z = order[0];
-    if (N === 38) {
-      // American wheel: two greens. 0 sits between two black pockets, 00 between two red
-      // ones, so which is which can be read off directly, every frame.
-      const a = order[0], b = order[1];
-      const nb = (k) => red[(k + 1) % N] + red[(k - 1 + N) % N];
-      const opposite = Math.abs(Math.abs(a - b) - N / 2) <= 2;
-      if (opposite && Math.abs(nb(a) - nb(b)) > 12) z = nb(a) < nb(b) ? a : b;
-      else z = off(b) < off(a) ? b : a; // unclear this frame (blur): stay with the one we were following
-    } else {
-      // if two candidates are close in greenness (blur), prefer the expected one
-      for (const k of order.slice(1, 3)) {
-        if (green[k] > green[order[0]] - 6 && off(k) < off(z) - 0.5 * pw) z = k;
+    let m;
+    this.rotorFrames = (this.rotorFrames || 0) + 1;
+    if (pred !== null && this.steady >= 3) {
+      m = matchPattern(col, G.type, G.numDir, pred, 2.5 * pw);
+      // every so often (or if the local match is weak) look all the way round, in case the
+      // rotor was flicked or we slipped
+      if (m.score < 0.35 || this.rotorFrames % 15 === 0) {
+        const all = matchPattern(col, G.type, G.numDir);
+        if (all.score > m.score + 0.08) { m = all; this.steady = 0; }
       }
-    }
-    const third = green[order[N === 38 ? 2 : 1]];
-    let conf = Math.max(0, Math.min(1, (green[z] - third) / 25));
-    const phiImg = angOf(z);
-    // A jump far from the expected position, with a steady history, is usually a misread.
-    // But the rotor really can change (a dealer flicks it the other way), so after a few
-    // frames in a row of "misreads" that agree with each other, believe them.
-    if (this.steady >= 6 && off(z) > 1.6 * pw && conf > 0.2) {
-      this.rejects = (this.rejects || 0) + 1;
-      if (this.rejects <= 4) conf = 0.1;
-      else { this.steady = 0; this.rejects = 0; this.lastPhi = null; }
-    } else this.rejects = 0;
-    if (conf > 0.2) {
+    } else m = matchPattern(col, G.type, G.numDir);
+    let conf = Math.max(0, Math.min(1, (m.score - 0.2) / 0.4));
+    let phiImg = m.phi;
+    // Rotor spinning too fast for the camera: the pockets smear into a plain ring and the
+    // code cannot be read, but the green zero is still there as a green smudge. Its middle
+    // is where the zero was at the middle of the exposure.
+    if (conf <= 0.25) {
+      const sm = greenSmear(col, G.N, G.type === 'american' ? pred : null, G.type === 'american');
+      if (sm) { phiImg = sm.phi; conf = sm.conf; this.blurred = true; } else this.blurred = false;
+    } else this.blurred = false;
+    if (conf > 0.25) {
       if (this.lastPhi !== null && t > this.lastT) {
         const rate = wrapPi(phiImg - this.lastPhi) / (t - this.lastT);
         this.rotorRate = this.steady ? 0.7 * this.rotorRate + 0.3 * rate : rate;
@@ -101,7 +112,7 @@ export class Analyzer {
       this.lastPhi = phiImg; this.lastT = t;
     }
     this.phiImg = phiImg;
-    return { phi: phiImg - this.alpha, phiImg, conf };
+    return { phi: phiImg - this.alpha, phiImg, conf, score: m.score };
   }
 
   get alpha() { return (this.alphaBins / NA_S) * TAU; }
@@ -111,11 +122,16 @@ export class Analyzer {
   // rotor). After the drop, a new blob that is not in the template, and stays put relative
   // to the rotor, is the ball. learn = true updates the template; false looks for the ball.
   pocketScan(G, rgba, W, H, learn) {
-    const NR = 8, n = NA_R * NR, Hm = G.map.H, tmp = [0, 0, 0];
+    // The lock's ring is wherever the pocket-edge comb is strongest, which on some wheels is
+    // only the number ring. The ball rests in the pockets, which can sit further in, so scan
+    // well inside the lock's inner edge too.
+    // Radii are sampled finely: the ball is small, and must not slip between two of them.
+    const NR = 22, n = NA_R * NR, Hm = G.map.H, tmp = [0, 0, 0];
+    const r0 = Math.max(0.42, G.rin - 0.3);
     const L = this.pkL || (this.pkL = new Float32Array(n));
     const T = this.pkT || (this.pkT = new Float32Array(n));
     for (let r = 0; r < NR; r++) {
-      const rho = G.rin + ((r + 0.5) / NR) * (1 - G.rin);
+      const rho = r0 + ((r + 0.5) / NR) * (1 - r0);
       for (let a = 0; a < NA_R; a++) {
         const x = rho * COS_R[a], y = rho * SIN_R[a];
         const w = Hm[2][0] * x + Hm[2][1] * y + Hm[2][2];
@@ -143,37 +159,60 @@ export class Analyzer {
           const v = T[a0 + r];
           if (v < 0) continue;
           const q = ref[ar + r];
-          ref[ar + r] = q < 0 ? v : q + (v > q ? 0.2 : 0.04) * (v - q);
+          // remember the brightest each rotor spot gets, for several turns: a pocket looks
+          // different as it passes through the room's light and shade, and a slow rotor
+          // takes seconds to come round again
+          ref[ar + r] = q < 0 ? v : q + (v > q ? 0.3 : 0.004) * (v - q);
         }
       }
+      this.pkEv = null; // evidence starts afresh next time we look
       return null;
     }
-    const prof = new Float64Array(NA_R);
-    const vals = [];
+    // Evidence is added up in the rotor's own (turning) frame. Glints from the room lights
+    // flash on the metal separators as they pass, but they stay put in the room, so in the
+    // rotor's frame they sweep all the way round and average out. The ball sits in one
+    // pocket and builds up.
+    if (!this.pkEv) this.pkEv = new Float32Array(n);
+    const ev = this.pkEv;
     for (let a = 0; a < NA_R; a++) {
-      let m = 0;
+      const arI = (((a - k) % NA_R) + NA_R) % NA_R;
       for (let r = 0; r < NR; r++) {
         const v = T[a * NR + r];
-        if (v <= 0) continue;
-        let top = 0;
-        for (let da = -3; da <= 3; da++) {
-          const ar = ((((a - k + da) % NA_R) + NA_R) % NA_R) * NR;
-          for (let rr = Math.max(0, r - 1); rr <= Math.min(NR - 1, r + 1); rr++) if (ref[ar + rr] > top) top = ref[ar + rr];
+        let res = 0;
+        if (v > 0) {
+          let top = 0;
+          for (let da = -3; da <= 3; da++) {
+            const q0 = (((arI + da) % NA_R) + NA_R) % NA_R * NR;
+            for (let rr = Math.max(0, r - 1); rr <= Math.min(NR - 1, r + 1); rr++) if (ref[q0 + rr] > top) top = ref[q0 + rr];
+          }
+          // count it only if clearly brighter than anything this rotor spot has shown before
+          res = v - top > 20 + 0.25 * top ? 1 : 0;
         }
-        if (v - top > m) m = v - top;
+        // how often, lately, has this rotor spot shown something new? The ball: nearly every
+        // frame. A passing flash: a frame or two per turn.
+        ev[arI * NR + r] += 0.08 * (res - ev[arI * NR + r]);
       }
-      prof[a] = m;
-      vals.push(m);
     }
-    vals.sort((x, y) => x - y);
-    const sc = vals[Math.floor(vals.length * 0.9)] + 4; // typical leftover response
+    const prof = new Float64Array(NA_R);
+    for (let ar = 0; ar < NA_R; ar++) {
+      let m = 0;
+      for (let r = 0; r < NR; r++) if (ev[ar * NR + r] > m) m = ev[ar * NR + r];
+      prof[ar] = m;
+    }
     let best = 0, bestA = 0;
-    for (let a = 0; a < NA_R; a++) if (prof[a] > best) { best = prof[a]; bestA = a; }
-    // centroid of the blob for a steadier angle
+    for (let ar = 0; ar < NA_R; ar++) if (prof[ar] > best) { best = prof[ar]; bestA = ar; }
     let sw = 0, sa = 0;
     for (let d = -6; d <= 6; d++) { const w = prof[(bestA + d + NA_R) % NA_R]; sw += w; sa += w * d; }
-    const angImg = ((bestA + (sw ? sa / sw : 0) + 0.5) / NA_R) * TAU;
-    return { strength: best / sc, psi: wrapPi(angImg - this.phiImg) };
+    // how much does this pocket stand out from the next best spot elsewhere on the ring?
+    let second = 0;
+    for (let ar = 0; ar < NA_R; ar++) {
+      const d = Math.min(Math.abs(ar - bestA), NA_R - Math.abs(ar - bestA));
+      if (d > 2 * K && prof[ar] > second) second = prof[ar];
+    }
+    // rotor-frame angle of the blob: bins were shifted by k whole bins, phiImg is the exact shift
+    const psi = ((bestA + (sw ? sa / sw : 0) + 0.5 + k) / NA_R) * TAU - this.phiImg;
+    // strength: share of recent frames with the ball there, on a 0 to 10 scale
+    return { strength: best * 10, psi: wrapPi(psi), clear: best / (second + 0.05) };
   }
 
   // ---- stator: camera roll and ball ------------------------------------------

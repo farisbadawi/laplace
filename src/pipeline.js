@@ -46,9 +46,17 @@ export class Pipeline {
     e.flatView = G.E.b / G.E.a < 0.62;
     const hint = e.ballHint(t);
     const m = this.analyzer.process(G, rgba, W, H, t, hint);
-    // learn the pocket ring while the ball is elsewhere; after the drop, look for the ball in it
-    const pocket = this.analyzer.pocketScan(G, rgba, W, H, e.state !== 'dropped');
-    const events = e.update(t, m.rotor, m.ball, pocket);
+    // can the camera see a given point of the wheel? (stator coordinates -> inside the picture)
+    const ca = Math.cos(m.alpha), sa = Math.sin(m.alpha);
+    e.frameTest = (x, y) => {
+      const p = G.map.toImage(ca * x - sa * y, sa * x + ca * y);
+      return p.x > 6 && p.y > 6 && p.x < W - 6 && p.y < H - 6;
+    };
+    // Learn what the pocket ring looks like while the ball is known to be elsewhere; when the
+    // ball is out of sight or has dropped, look for it sitting in a pocket.
+    const want = e.wantsPocket(t);
+    const pocket = this.analyzer.pocketScan(G, rgba, W, H, !want);
+    const events = e.update(t, m.rotor, m.ball, want ? pocket : null);
     return { t, locked: true, found: true, G, rotor: m.rotor, ball: m.ball, alpha: m.alpha, pocket, hint, events, state: e.state };
   }
 

@@ -16,9 +16,9 @@ import { drawConfidence } from './ui/charts.js';
 const $ = (id) => document.getElementById(id);
 
 // ---------------------------------------------------------------- settings
-const SKEY = 'laplace.settings.v2';
+const SKEY = 'laplace.settings.v4';
 const settings = Object.assign({
-  preset: 'casino', lockMode: 'auto', lockLead: 3, lockAfter: 3, voice: true, ghosts: true,
+  preset: 'casino', lockMode: 'late', lockLead: 3, lockAfter: 3, voice: true, ghosts: true,
   simType: 'european', simCam: 'mid', simTruth: 'real', simShake: true,
 }, safeJSON(localStorage.getItem(SKEY)));
 function safeJSON(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
@@ -33,8 +33,8 @@ const IDEAL = { ...TRUE_WHEEL, wcSd: 0.002, paramSd: 0.01, tauFsd: 0.02, kickSd:
 
 // ---------------------------------------------------------------- state
 const profiles = {
-  real: new WheelProfile(localStorage, 'laplace.profile.real.v2'),
-  sim: new WheelProfile(localStorage, 'laplace.profile.sim.v2'),
+  real: new WheelProfile(localStorage, 'laplace.profile.real.v3'),
+  sim: new WheelProfile(localStorage, 'laplace.profile.sim.v3'),
 };
 profiles.real.setPreset(settings.preset);
 profiles.sim.setPreset('casino');
@@ -250,16 +250,20 @@ function processFrame(img, t, draw = true) {
   app.out = out;
   if (out.found) {
     app.foundFrames++;
+    if (!wasLocked || app.lockedSince === undefined) app.lockedSince = out.t;
     app.lastFound = out;
     if (!wasLocked || !app.lockedAtWall) app.lockedAtWall = app.lastWall;
     app.searchSince = 0;
-    if (out.ball.found && out.state === 'tracking') app.trail.push({ t, x: out.ball.x, y: out.ball.y });
     for (const ev of out.events) handleEvent(ev);
+    const sp = pipe.engine.spin;
+    app.trail = [];
+    if (sp && out.state === 'tracking') {
+      for (let i = sp.t.length - 1; i >= 0 && t - sp.t[i] < 0.45; i--) app.trail.unshift({ t: sp.t[i], x: sp.px[i], y: sp.py[i] });
+    }
   } else if (!pipe.locked) {
     app.lockedAtWall = 0;
     if (!app.searchSince) app.searchSince = app.lastWall;
   }
-  while (app.trail.length && t - app.trail[0].t > 0.45) app.trail.shift();
   if (draw) drawLive();
   if (app.lastWall - app.lastPanelWall > 150) { updateAll(); app.lastPanelWall = app.lastWall; }
 }
@@ -267,12 +271,12 @@ function processFrame(img, t, draw = true) {
 function handleEvent(ev) {
   app.log.push({ t: +app.lastT.toFixed(2), type: ev.type, n: ev.number ?? (ev.locked ? ev.locked.top : undefined) });
   if (app.log.length > 300) app.log.shift();
-  if (ev.type === 'spin-start') { app.trail = []; hideResultForm(); }
+  if (ev.type === 'spin-confirmed' || ev.type === 'resume') hideResultForm();
   if (ev.type === 'lock') {
     app.lockWall = performance.now();
-    if (settings.voice) speak(ev.locked.top);
+    if (settings.voice && !ev.locked.late) speak(ev.locked.top);
   }
-  if (ev.type === 'drop') showResultForm('Landed on', '');
+  if (ev.type === 'drop' && pipe.engine.spin && pipe.engine.spin.confirmed) showResultForm('Landed on', '');
   if (ev.type === 'result') showResultForm('Landed on', ev.source === 'auto' ? 'Read by the camera. Type over it if wrong.' : 'Saved.');
   if (ev.type === 'need-result') showResultForm('Landed on', 'Could not read the pocket. Type the number.');
   updateAll();
@@ -389,10 +393,15 @@ function drawOverlays(g, s, out) {
     }
     g.lineCap = 'butt';
   }
-  if (out.ball.found && e.state === 'tracking') {
-    const p = st(out.ball.x, out.ball.y);
+  if (e.state === 'tracking' && out.hint) {
+    // The ball: a solid ring where it is seen. When it is out of sight (off the edge of the
+    // picture, behind the rim) a dashed ring keeps going where physics says it is.
+    const seen = app.trail.length && out.t - app.trail[app.trail.length - 1].t < 0.08;
+    const p = seen ? st(app.trail[app.trail.length - 1].x, app.trail[app.trail.length - 1].y) : st(out.hint.x, out.hint.y);
     g.strokeStyle = '#ffffff'; g.lineWidth = 1.8 * lw;
+    if (!seen) g.setLineDash([4 * lw, 4 * lw]);
     g.beginPath(); g.arc(p.x, p.y, 8 * lw, 0, TAU); g.stroke();
+    g.setLineDash([]);
   }
 }
 
@@ -530,14 +539,28 @@ function updateCall(tNow) {
   if (!e) { setCall({ mode: 'idle', state: 'Looking for the wheel', num: null, main: 'No call yet', sub: 'Keep the whole ring of numbers in view' }); return; }
   const wheel = pipe.wheel;
   const pr = profile.priors();
-  const learnedLine = pr.nSpins ? `Learned from ${pr.nSpins} spin${pr.nSpins > 1 ? 's' : ''} on this wheel` : 'First spin on this wheel: physics only, so expect a rough call';
+  const cm = profile.curveModel(wheel.N);
+  let learnedLine = pr.nSpins ? `Learned from ${pr.nSpins} spin${pr.nSpins > 1 ? 's' : ''} on this wheel` : 'First spin on this wheel: nothing learned yet, so this call is a guess';
+  if (cm && cm.n >= 5 && cm.sdSeen >= 7) learnedLine = `After ${cm.n} results: this wheel scatters the ball widely, so calls here are close to chance`;
   const nm = (i) => wheel.numberAt(i);
   const callText = (i) => `${nm(i)} ${colorOf(nm(i))}`;
-  const sp = e.spin || e.last;
-  if (e.state === 'idle' && !e.last) { setCall({ mode: 'idle', state: 'Ready', num: null, main: 'Spin the wheel', sub: learnedLine }); return; }
+  // a ball that has only just been spotted may be the dealer's hand: until it has gone
+  // round once, keep showing the last spin's outcome
+  const fresh = e.spin && (e.spin.confirmed || !e.last);
+  const sp = fresh ? e.spin : e.last || e.spin;
+  if (!sp) { setCall({ mode: 'idle', state: 'Ready', num: null, main: 'Spin the wheel', sub: learnedLine }); return; }
   const L = sp.locked, pred = sp.pred;
-  if (e.state === 'tracking') {
-    if (!pred) { setCall({ mode: 'live', state: 'Measuring the ball and the rotor', num: null, main: 'Tracking', sub: learnedLine }); return; }
+  if (sp !== e.spin && sp.result === undefined) {
+    setCall({
+      mode: 'miss', state: 'Could not read where it landed', num: L ? nm(L.topIdx) : null,
+      main: L ? `Called ${callText(L.topIdx)}` : 'No call', sub: 'Type the number it landed on, to score this spin and learn from it',
+      chips: L ? L.windowIdx : null, centre: L ? L.topIdx : null,
+    });
+    return;
+  }
+  if (e.state === 'tracking' && sp === e.spin) {
+    if (!sp.confirmed) { setCall({ mode: 'live', state: 'Ball spotted', num: null, main: 'Tracking', sub: 'Following it for a lap to be sure it is a spin' }); return; }
+    if (!pred || e.rotorStale(tNow)) { setCall({ mode: 'live', state: 'Measuring the ball and the rotor', num: null, main: 'Tracking', sub: e.rotorStale(tNow) ? 'Waiting until the rotor can be read' : learnedLine }); return; }
     const src = L || pred, topIdx = L ? L.topIdx : pred.top;
     const toDrop = Math.max(0, pred.tDrop.p50 - tNow);
     setCall({
@@ -549,7 +572,7 @@ function updateCall(tNow) {
     });
     return;
   }
-  if (e.state === 'dropped' && sp.result === undefined) {
+  if (e.state === 'dropped' && sp === e.spin && sp.result === undefined) {
     if (!L) { setCall({ mode: 'live', state: 'Ball dropped', num: null, main: 'No call this spin', sub: 'The ball dropped before there was enough to go on' }); return; }
     setCall({
       mode: 'locked', state: L.late ? 'Called at the drop' : `Locked ${(sp.tDrop - L.t).toFixed(1)} s before the drop`,
@@ -583,8 +606,8 @@ function updateCall(tNow) {
 
 function lockNote(toDrop) {
   const d = `Drop in about ${toDrop.toFixed(1)} s`;
-  if (settings.lockMode === 'auto') return `${d}, locks ${settings.lockLead} s before`;
-  if (settings.lockMode === 'early') return `${d}, locks ${settings.lockAfter} s after launch`;
+  if (settings.lockMode === 'late') return `${d}. Refining, locks when it stops improving`;
+  if (settings.lockMode === 'early') return `${d}. Locks ${settings.lockAfter} s into the spin`;
   return `${d}. Press Space to lock`;
 }
 
@@ -605,10 +628,10 @@ function updateAll() {
   else if (searching) lockLine('search', e ? 'Lost the wheel, looking again' : 'Looking for the wheel');
   else lockLine('on', `Wheel locked: ${typeName(pipe.wheel)}, ${pipe.wheel.N} pockets`);
   let tip = '';
-  if (searching && searchedFor > 4) tip = 'Keep the whole ring of numbers in view, with the wheel filling most of the picture. More light helps.';
+  if (searching && searchedFor > 4) tip = 'Looking for the ring of red and black numbers. Get the whole ring in the picture and a little closer; more light helps.';
+  else if (f && pipe.locked && e && e.rotorStale(tNow) && app.lastT - app.lockedSince > 2) tip = 'The rotor is turning too fast for the camera to read its numbers. Spin it more gently, or add light.';
   else if (f && pipe.locked && f.G.E.b / f.G.E.a < 0.62) tip = 'Hold the camera higher so it looks down on the wheel. From this low the ball is hidden behind the rim for part of each lap.';
   $('tip').hidden = !tip; $('tip').textContent = tip;
-  $('assistBtn').hidden = !(searching && searchedFor > 6) || !!app.assist;
   $('relockBtn').hidden = !app.source || !!app.assist;
 
   let ballW = NaN;
@@ -640,11 +663,20 @@ function updateAll() {
   rows($('tracking'), tr);
 
   const pr = profile.priors(), N = pipe.wheel.N;
+  const cm = profile.curveModel(N);
+  // what kind of wheel is this? Some scatter the ball so much that no call can beat chance.
+  let verdict = 'needs a few results', vcls = '';
+  if (cm && cm.n >= 5) {
+    if (cm.sdSeen < 3.5) { verdict = 'predictable'; vcls = 'good'; }
+    else if (cm.sdSeen < 7) verdict = 'partly predictable';
+    else verdict = 'scatters the ball: near chance';
+  }
   rows($('learned'), [
     ['Spins learned', String(pr.nSpins)],
-    ['Drop speed', `${fmt(Math.exp(pr.lwc.mu) / TAU, 2)} rev/s`],
-    ['Landing spread', `±${fmt(pr.fwd.sd / (TAU / N), 1)} pockets`, pr.nSpins >= 3 && pr.fwd.sd / (TAU / N) < 4 ? 'good' : ''],
-    ['Wheel tilt', pr.tilt.amp > 0.01 ? `${fmt(pr.tilt.amp * 100, 1)}% faster one side` : 'none found'],
+    ['Slow-down curve', cm ? `from ${cm.nCurve} ${cm.nCurve === 1 ? 'spin' : 'spins'}` : 'not yet'],
+    ['Ball leaves the rim at', cm || pr.nSpins ? `${fmt(cm ? cm.wA / 1.1 : Math.exp(pr.lwc.mu) / TAU, 2)} rev/s` : '-'],
+    ['Landing spread', cm && cm.n >= 2 ? `±${fmt(cm.sdSeen, 1)} pockets` : '-', cm && cm.n >= 3 && cm.sdSeen < 4 ? 'good' : ''],
+    ['This wheel', verdict, vcls],
   ]);
   const st = profile.stats();
   rows($('score'), [
@@ -697,7 +729,7 @@ function initSettings() {
   const bind = { setPreset: 'preset', setLock: 'lockMode', setLockLead: 'lockLead', setLockAfter: 'lockAfter', setSimType: 'simType', setSimCam: 'simCam', setSimTruth: 'simTruth' };
   for (const [id, key] of Object.entries(bind)) $(id).value = settings[key];
   $('setVoice').checked = settings.voice; $('setGhosts').checked = settings.ghosts; $('setSimShake').checked = settings.simShake;
-  const lockRows = () => { $('lockLeadRow').hidden = settings.lockMode !== 'auto'; $('lockAfterRow').hidden = settings.lockMode !== 'early'; };
+  const lockRows = () => { $('lockLeadRow').hidden = settings.lockMode !== 'late'; $('lockAfterRow').hidden = settings.lockMode !== 'early'; };
   lockRows();
   const on = (id, fn) => $(id).addEventListener('change', (ev) => { fn(ev.target); saveSettings(); updateAll(); });
   on('setPreset', (t) => { settings.preset = t.value; profiles.real.setPreset(t.value); });
@@ -723,7 +755,6 @@ $('startCameraBtn').addEventListener('click', () => startCamera());
 $('startSimBtn').addEventListener('click', () => startSim());
 $('settingsBtn').addEventListener('click', () => $('settings').showModal());
 $('relockBtn').addEventListener('click', () => { pipe.relock(); app.searchSince = performance.now(); updateAll(); });
-$('assistBtn').addEventListener('click', startAssist);
 $('assistUndo').addEventListener('click', () => { app.assist.pts.pop(); renderAssist(); drawLive(); });
 $('assistCancel').addEventListener('click', () => endAssist(false));
 $('assistDone').addEventListener('click', () => endAssist(true));

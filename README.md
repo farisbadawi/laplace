@@ -10,47 +10,63 @@ Named after Laplace's demon: if you know where everything is and how fast it mov
 
 ## Using it
 
-1. Open the link and tap **Start camera** (phones use the rear camera). No wheel handy? Tap **Watch the simulator**.
+1. Open the link and tap **Start camera** (phones use the rear camera). No wheel handy? Tap **Watch the simulator**, or load a video of a wheel with **Video**.
 2. Point it at the wheel so the whole ring of numbers is in view. Looking down from above works best. The status line turns green when the wheel is locked, and for a moment it draws every pocket number where it thinks it is, so you can see it got it right.
-3. Spin. The app spots the ball by itself, predicts live, and locks a call a few seconds before the drop (change this in Settings). It then reads which pocket the ball landed in. If it cannot, type the number.
-4. Every finished spin teaches it about this wheel. On the first spin it only has physics to go on, so that call is rough. If you change wheels, use "Forget this wheel".
+3. Spin. The app spots the ball by itself, shows a live call from the first lap, and locks the call as soon as waiting longer would not improve it (change this in Settings). It then reads which pocket the ball landed in. If it cannot, type the number.
+4. Every finished spin teaches it about this wheel. On the first spin it has nothing to go on, so that call is a guess. If you change wheels, use "Forget this wheel".
 
-If it ever cannot find the wheel, it offers "Help it find the wheel": tap five spots on the number ring and it takes it from there.
+There is nothing to calibrate, and nothing to tap on the picture.
 
 Keys: Space locks the call now, Esc cancels a spin.
 
 ## How it works
 
-1. **Find the wheel.** The red number cells of a roulette wheel form a ring. The app finds red blobs and fits an ellipse through them.
-2. **Lock it to the pixel.** The pockets are exactly evenly spaced. The app adjusts the ellipse and the camera perspective until the pocket edges round the ring are perfectly periodic (37 or 38 per turn) and stop exactly at the ring's edges. No lens or focal length information is needed.
-3. **Read it.** Each pocket's colour is classified. Green is 0. The red and black order has to match a real wheel, which also tells European from American and which way the numbers run. If it does not match, the app refuses to lock.
-4. **Follow it.** The lock is refreshed on every frame, so it moves with a hand-held camera. Twisting the phone is measured from the parts that do not spin and removed.
-5. **Rotor angle** comes from the green 0 (which pocket is which) plus the phase of the pocket edges (the exact fraction), with no reference picture.
-6. **Ball.** A bright spot or streak on the stationary part that is thin across the track and not fixed in place. Shiny wheels throw reflections, so several candidates are kept and the ball is the one that moves steadily round the wheel. The rim circle is learned from the ball itself.
-7. **Physics.** While on the rim the ball slows as `d(speed)/dt = -(a + b * speed^2)` (rolling friction plus air drag), fitted live. It leaves the rim at a fairly fixed speed for a given wheel.
-8. **Prediction.** 3,000 possible futures consistent with what the camera has seen are played forward: when the ball drops, where, which pocket is under it when it lands, and how far it bounces. The share of futures ending in each pocket is that pocket's probability.
-9. **Learning.** After each spin it stores the physics and the result and relearns how far past the drop point the ball tends to end up, ignoring spins that look like outliers.
+1. **Find the wheel.** The red number cells of a roulette wheel form a ring. The app finds red blobs and fits ellipses through them.
+2. **Lock it to the pixel.** The pockets are exactly evenly spaced. The app adjusts the ellipse and the camera perspective until the pocket edges round the ring are perfectly periodic (37 or 38 per turn). No lens or focal length information is needed.
+3. **Read it.** The order of red, black and green round a wheel is fixed and known. The app slides the whole known sequence round the ring it sees and takes the best match. Every pocket votes at once, so numerals, blur and glare cannot shift the answer. The match gives the wheel type, which way the numbers run, and where pocket 0 is. If nothing matches well, it refuses to lock.
+4. **Follow it.** The lock is refreshed on every frame, so it moves with a hand-held camera. If the rotor spins too fast to make out (or a hand is in the way) but the rest of the picture has not moved, it holds the last good lock instead of losing the wheel.
+5. **Rotor angle** is the same sliding match, done every frame. A rotor blurred by speed is read from the green smudge of the zero.
+6. **Ball.** A bright spot or streak on the stationary part that is thin across the track and not fixed in place. Shiny wheels throw reflections, so every candidate is tracked and the ball is the one that moves steadily round the wheel. The spin carries on while the ball is out of sight (off the edge of the picture, behind the rim), and the app learns which stretches of the rim are blind.
+7. **Speed by lap time.** The ball's speed is measured by how long it takes to come back round to the same spot. Both sightings are at the same place in the picture, so camera distortion cancels.
+8. **The wheel's own slow-down curve.** A ball on a given wheel slows the same way every spin. The app records that curve from the spins it has watched, so once it sees how fast the ball is going it knows how long until the ball leaves the rim, with no friction formula. On real footage the curve repeats to within about 0.05 s between two speeds, and after a few seconds of a spin the time the ball will reach a given speed, about 15 s later, is known to about 0.15 s.
+9. **Landing.** From results it learns how far round the rotor the ball ends up after that point, and how long the rotor keeps turning under the ball before catching it. It also learns how widely this wheel scatters the ball, and the probabilities it shows are that honest spread.
+10. **First spin on a new wheel:** nothing is learned yet, so it falls back to a physics fit (`d(speed)/dt = -(a + b * speed^2)`) with typical values. Treat that call as a guess.
 
 ## How accurate is it
 
-Checked on real footage: two spins from a real casino wheel (the public RouletteVision research clips). The wheel was found automatically in the first frame, the ball was followed through its drop, and both results (14 and 23) were read correctly.
+Two different questions, with two different answers.
 
-Measured with `npm run eval` on the simulated wheel, which has known answers, with no calibration of any kind:
+**Does it analyse the video correctly?** Yes, measured on real footage of four real wheels:
 
-| | Fixed camera | Hand-held camera | Pure chance |
-|---|---|---|---|
-| Wheel found | first frame | first frame | |
-| Frames with the wheel locked | 100% | 100% | |
-| Results read by the camera | 24 of 24 | 24 of 24 | |
-| Tidy physics, after 3 spins: exact pocket | 5 of 18 | 6 of 18 | 2.7% |
-| Tidy physics, after 3 spins: within 2 pockets | 18 of 18 | 18 of 18 | 13.5% |
-| Realistic bounces, after 3 spins: within 2 pockets | | 2 of 11 | 13.5% |
+| Footage | What happened |
+|---|---|
+| Casino wheel, angled camera, part of the rim off screen (31 minutes, 52 spins) | Wheel held 100% of frames. Every spin followed and called before the drop. 49 of 52 results read by the camera, and all 33 of those checked against the video's own scoreboard were right. |
+| Wooden wheel filmed from above (3 spins) | All 3 followed and read (2 checked against that video's own result bar). |
+| Research clips of an automatic casino wheel (2 spin endings) | Both results read correctly (14 and 23). |
+| Two cheap plastic wheels (no full spin in the clips) | Found and locked. One rotor spun too fast to read for 14 s: the lock was held throughout. |
 
-(High and medium camera angles, 12 spins each. "Tidy physics" means the simulated ball behaves consistently after it drops; "realistic bounces" adds the scatter a real ball has.)
+**Does the call come true?** That depends on the wheel, and the app tells you which kind you have.
 
-What this means: finding the wheel and analysing the video are reliable, including hand-held. How often the call is right depends on the wheel. If the ball behaves consistently after it drops, the app is usually within two pockets once it has seen a few spins. If the ball bounces chaotically, nobody can do much better than a small edge over chance, which matches published research (Small and Tse, 2012). The "Landing spread" figure in the app tells you which kind of wheel you have.
+On the simulated wheel (known answers, `npm run eval`), after 3 practice spins:
 
-Known limits: it needs the wheel to have red number cells and a green zero (every standard wheel does). From a low, flat angle the rim hides the ball for part of each lap and calls get poor; the app tells you to hold the camera higher. The first spin on a new wheel is close to a guess.
+| | Fixed camera | Hand-held | American, hand-held | Pure chance |
+|---|---|---|---|---|
+| Results read by the camera | 12 of 12 | 12 of 12 | 10 of 10 | |
+| Ball behaves consistently after the drop: exact pocket | 2 of 9 | 2 of 9 | 1 of 7 | 2.7% |
+| Same: within 2 pockets | 7 of 9 | 6 of 9 | 4 of 7 | 13.5% |
+| Ball bounces widely: within 2 pockets | | 2 of 9 | | 13.5% |
+
+On the real casino wheel above, the calls were no better than chance (4 of 40 within two pockets, where chance gives about 5), and that is the wheel, not the tracking. Over 49 spins, where the ball ended up had no statistically significant link to where it was, or how fast, at any moment before it dropped. That wheel's deflectors and shallow pockets scatter the ball almost uniformly. A professional wheel is built to do exactly this. A cheaper wheel with deeper pockets usually is not.
+
+So: tracking, timing and reading are reliable. Whether the pocket can be called depends on how much the wheel scatters the ball after it leaves the rim. The app measures that ("Landing spread") and after five results says plainly whether this wheel is predictable.
+
+Known limits:
+- It needs red and black number cells with a green zero (every standard wheel has them).
+- The first spin on a new wheel is a guess. Calls only mean something after a few results.
+- A rotor spinning so fast that the camera blurs it cannot be read: spin it gently, and use good light.
+- From a low, flat angle the rim hides the ball and the pockets, and results have to be typed in.
+- A tilted wheel (ball always leaving the rim at the same place) is not modelled separately.
+- With two wheels on screen it may pick the wrong one.
 
 ## Tests
 
@@ -63,9 +79,12 @@ npm run eval -- --cam low --truth ideal   # other options: --cam high|mid|low, -
 ## Files
 
 - `src/wheelfind.js`: finding, locking, reading and following the wheel
-- `src/analyzer.js`: rotor angle, camera roll, ball and result from each frame
-- `src/spin.js`, `src/learning.js`: the life of a spin, and what is learned per wheel
-- `src/physics.js`, `src/predictor.js`: ball physics fit and Monte Carlo prediction
+- `src/analyzer.js`: rotor angle, camera roll, ball candidates and result from each frame
+- `src/balltrack.js`: telling the ball from reflections by how it moves
+- `src/spin.js`: the life of a spin
+- `src/curve.js`: the wheel's learned slow-down curve and the call made from it
+- `src/learning.js`: what is remembered per wheel
+- `src/physics.js`, `src/predictor.js`: the physics fit used before anything is learned
 - `src/geometry.js`: ellipse fitting and the perspective map
 - `src/ui/`, `src/main.js`: the twin wheel, the chart and the app itself
 - `src/synth/`: simulated wheel, renderer and hand-held camera model, for tests and the demo
