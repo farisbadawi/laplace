@@ -1,0 +1,12 @@
+{
+  "name": "laplace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Live roulette prediction from a camera, using computer vision and physics.",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "eval": "node test/sim-eval.mjs",
+    "serve": "python3 -m http.server 8080"
+  }
+}
