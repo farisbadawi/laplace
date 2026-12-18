@@ -1,6 +1,8 @@
 # Laplace
 
-A web app that watches a real roulette wheel through a camera and calls the pocket before the ball drops. It runs entirely in the browser (laptop or phone), needs no server, no installs and no internet once loaded.
+A web app that watches a real roulette wheel through a camera and calls the pocket before the ball drops.
+
+**Live: https://farisbadawi.github.io/laplace/** (works on laptops and phones) It runs entirely in the browser (laptop or phone), needs no server, no installs and no internet once loaded.
 
 Named after Laplace's demon: if you know where everything is and how fast it moves, you can predict the future. Roulette is built to fight that, so the app is honest about how sure it is.
 
@@ -15,7 +17,7 @@ python3 -m http.server 8080
 
 Open http://localhost:8080 in Chrome, Safari or Edge. Browsers only allow the camera on `localhost` or on an `https://` page.
 
-Phone: the page must be served over https (for example GitHub Pages). Open it, tap Camera, allow access. The rear camera is used by default.
+Phone: open https://farisbadawi.github.io/laplace/, tap Camera, allow access. The rear camera is used by default. (Phones only allow the camera on https pages, which is why it lives on GitHub Pages.)
 
 No wheel? Tap **Simulator**. It renders a 3D wheel with real perspective, motion blur and noise, calibrates itself and spins on its own, so you can see every part working.
 
